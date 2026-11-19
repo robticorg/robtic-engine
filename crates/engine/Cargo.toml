@@ -1,0 +1,25 @@
+[package]
+name = "robtic-engine"
+description = "Robtic Engine: AutoMod service with its own Discord gateway connection (System bot token)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+robtic-rules = { path = "../rules" }
+robtic-automod = { path = "../automod" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+twilight-gateway = "0.16"
+twilight-http = "0.16"
+twilight-model = "0.16"
+twilight-cache-inmemory = "0.16"
+mongodb = "3"
+redis = { version = "0.27", features = ["tokio-comp"] }
+axum = "0.8"

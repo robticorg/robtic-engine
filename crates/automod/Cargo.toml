@@ -1,0 +1,17 @@
+[package]
+name = "robtic-automod"
+description = "AutoMod templates: normalization, word lists, regex, checks, Robtic Rules"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+robtic-rules = { path = "../rules" }
+serde.workspace = true
+regex.workspace = true
+aho-corasick.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
