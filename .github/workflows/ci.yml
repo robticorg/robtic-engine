@@ -1,7 +1,7 @@
 name: Check and build
 
-# Every push / PR: tests. Push to main: build ghcr.io/robticorg/robtic-engine (:production + :sha-…, PRIVATE).
-# Not deployed yet — the engine joins the robtic-bots stack when AutoMod leaves "coming soon".
+# Every push / PR: tests. Push to main: build ghcr.io/robticorg/robtic-engine (:production + :sha-…, PRIVATE), then
+# redeploy the robtic-bots stack (container robtic-engine) through its Portainer webhook, like the bots.
 
 on:
   push:
@@ -54,3 +54,21 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  redeploy:
+    name: Redeploy robtic-bots
+    needs: image
+    # The runner on the server (192.168.1.137): Portainer's webhook is reachable on the LAN only.
+    runs-on: [self-hosted, robtic-deploy]
+    timeout-minutes: 10
+    steps:
+      - name: Call the Portainer stack webhook
+        env:
+          WEBHOOK: ${{ secrets.ROBTIC_BOTS_PORTAINER_WEBHOOK_URL }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then
+            echo "::warning::ROBTIC_BOTS_PORTAINER_WEBHOOK_URL is not set — image pushed, nothing redeployed."
+            exit 0
+          fi
+          # Portainer serves a self-signed certificate on :9443.
+          curl --fail-with-body -sSk -X POST --max-time 300 "$WEBHOOK"

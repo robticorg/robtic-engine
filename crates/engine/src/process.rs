@@ -14,7 +14,7 @@ use twilight_cache_inmemory::DefaultInMemoryCache;
 use twilight_http::Client;
 use twilight_model::channel::message::AllowedMentions;
 use twilight_model::channel::Message;
-use twilight_model::gateway::payload::incoming::MemberAdd;
+use twilight_model::gateway::payload::incoming::{MemberAdd, MemberUpdate};
 use twilight_http::request::channel::reaction::RequestReactionType;
 use twilight_model::id::marker::{ChannelMarker, EmojiMarker, GuildMarker, MessageMarker, UserMarker};
 use twilight_model::id::Id;
@@ -33,6 +33,8 @@ pub struct Engine {
     pub events: AtomicU64,
     pub actions: AtomicU64,
     punished: Mutex<HashMap<String, Vec<f64>>>,
+    /// The name text last checked per member, so a role change (also a member update) doesn't punish twice.
+    names_seen: Mutex<HashMap<(u64, u64), u64>>,
 }
 
 fn hash(text: &str) -> u64 {
@@ -141,7 +143,7 @@ fn merge(verdicts: &[Verdict]) -> Vec<Planned> {
 
 impl Engine {
     pub fn new(http: Arc<Client>, cache: Arc<DefaultInMemoryCache>, store: Store, counters: Counters, dry_run: bool) -> Self {
-        Self { http, cache, store, counters, dry_run, connected: AtomicBool::new(false), events: AtomicU64::new(0), actions: AtomicU64::new(0), punished: Mutex::new(HashMap::new()) }
+        Self { http, cache, store, counters, dry_run, connected: AtomicBool::new(false), events: AtomicU64::new(0), actions: AtomicU64::new(0), punished: Mutex::new(HashMap::new()), names_seen: Mutex::new(HashMap::new()) }
     }
 
     /// False when this template already punished too many members this minute (and remembers this one otherwise).
@@ -157,15 +159,21 @@ impl Engine {
         true
     }
 
-    pub async fn on_message(self: &Arc<Self>, m: &Message) {
+    pub async fn on_message(self: &Arc<Self>, m: &Message, when: When) {
         let Some(guild_id) = m.guild_id else { return };
         if m.author.bot || m.webhook_id.is_some() || m.content.is_empty() && m.attachments.is_empty() {
+            return;
+        }
+        // Updates that aren't an edit of the text (embeds loading, pins) are ignored.
+        if when == When::MessageEdit && m.edited_timestamp.is_none() {
             return;
         }
         self.events.fetch_add(1, Ordering::Relaxed);
         let (guild, user, channel) = (guild_id.get(), m.author.id.get(), m.channel_id.get());
         let text_hash = hash(&m.content);
-        self.counters.message(guild, user, channel, text_hash);
+        if when == When::Message {
+            self.counters.message(guild, user, channel, text_hash);
+        }
 
         let state = match self.store.guild(guild).await {
             Ok(s) => s,
@@ -212,7 +220,7 @@ impl Engine {
         };
         for (i, t) in &state.templates {
             let it = &s.installed[*i];
-            verdicts.extend(t.check(When::Message, &facts, &it.actions, &it.inputs));
+            verdicts.extend(t.check(when, &facts, &it.actions, &it.inputs));
         }
         if verdicts.is_empty() {
             return;
@@ -220,9 +228,56 @@ impl Engine {
         self.carry_out(guild_id, m.channel_id, Some(m.id), m.author.id, &verdicts, s.log_channel_id.as_deref(), &m.content).await;
     }
 
+    /// Names and profiles against "profile" templates (Discord's member-profile rule isn't in the API library, so the
+    /// engine checks them itself). Each distinct name text is checked once per member.
+    async fn check_names(self: &Arc<Self>, guild_id: Id<GuildMarker>, user_id: Id<UserMarker>, texts: &[&str]) {
+        let (guild, user) = (guild_id.get(), user_id.get());
+        let h = hash(&texts.join(" | "));
+        {
+            let mut seen = self.names_seen.lock().unwrap();
+            if seen.get(&(guild, user)) == Some(&h) {
+                return;
+            }
+            if seen.len() > 100_000 {
+                seen.clear();
+            }
+            seen.insert((guild, user), h);
+        }
+        let Ok(state) = self.store.guild(guild).await else { return };
+        if !state.enabled {
+            return;
+        }
+        let s = &state.settings;
+        let verdicts: Vec<Verdict> = state.templates.iter().filter_map(|(i, t)| t.check_profile(texts, &s.installed[*i].actions)).collect();
+        if !verdicts.is_empty() {
+            self.carry_out(guild_id, Id::new(1), None, user_id, &verdicts, s.log_channel_id.as_deref(), &format!("name: {}", texts.join(" / "))).await;
+        }
+    }
+
+    pub async fn on_member_update(self: &Arc<Self>, e: &MemberUpdate) {
+        if e.user.bot {
+            return;
+        }
+        let mut texts: Vec<&str> = vec![e.user.name.as_str()];
+        if let Some(g) = e.user.global_name.as_deref() {
+            texts.push(g);
+        }
+        if let Some(n) = e.nick.as_deref() {
+            texts.push(n);
+        }
+        self.check_names(e.guild_id, e.user.id, &texts).await;
+    }
+
     pub async fn on_member_join(self: &Arc<Self>, e: &MemberAdd) {
         let guild = e.guild_id.get();
         self.counters.join(guild);
+        if !e.user.bot {
+            let mut texts: Vec<&str> = vec![e.user.name.as_str()];
+            if let Some(g) = e.user.global_name.as_deref() {
+                texts.push(g);
+            }
+            self.check_names(e.guild_id, e.user.id, &texts).await;
+        }
         let Ok(state) = self.store.guild(guild).await else { return };
         if !state.enabled || !state.templates.iter().any(|(_, t)| t.has_rules_for(When::MemberJoin)) {
             return;

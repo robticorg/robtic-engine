@@ -74,3 +74,15 @@ fn rules_with_inputs_run() {
     inputs.insert("limit".into(), Value::Num(10.0));
     assert!(c.check(When::Message, &busy, &Actions::default(), &inputs).is_empty());
 }
+
+#[test]
+fn profile_templates_check_names_not_messages() {
+    use crate::model::{Actions, Contents, NativeRule, TemplateVersion};
+    let tv = TemplateVersion { template_id: "n".into(), name: "Names".into(), version: 1, contents: Contents { words: vec!["badname".into()], native: Some(NativeRule::Profile), ..Default::default() } };
+    let t = crate::CompiledTemplate::compile(&tv, &[]);
+    let a = Actions::default();
+    let v = t.check_profile(&["Mr Badname"], &a).expect("name caught");
+    assert!(!v.actions.iter().any(|p| matches!(p, crate::Planned::Delete)));
+    assert!(t.check_profile(&["Nice person"], &a).is_none());
+    assert_eq!(t.mention_limit, 5);
+}

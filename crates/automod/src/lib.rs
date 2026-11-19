@@ -7,7 +7,7 @@ pub mod model;
 pub mod normalize;
 pub mod words;
 
-use model::{Actions, Condition, Contents, Punishment, TemplateVersion};
+use model::{Actions, Condition, Contents, NativeRule, Punishment, TemplateVersion};
 use regex::{Regex, RegexSet, RegexSetBuilder};
 use robtic_rules::{ActionKind, Evaluator, Facts, RuleSet, Value, When};
 use std::collections::HashMap;
@@ -53,6 +53,12 @@ pub trait MessageFacts: Facts {
 pub struct CompiledTemplate {
     pub template_id: String,
     pub name: String,
+    /// A Discord AutoMod rule this template asks for (spam, mention spam, word presets — the planner creates it in
+    /// Discord) or `profile` (names and profiles: the engine checks them itself, with `profile_words`).
+    pub native: Option<NativeRule>,
+    /// The mention limit for a Discord mention-spam rule (from a `mentions` check, else 5).
+    pub mention_limit: u8,
+    profile_words: WordMatcher,
     words: WordMatcher,
     regex: Option<RegexSet>,
     conditions: Vec<Condition>,
@@ -139,7 +145,24 @@ impl CompiledTemplate {
         let good: Vec<&String> = c.regex.iter().filter(|r| compile_regex(r).is_ok()).collect();
         let regex = (!good.is_empty()).then(|| RegexSetBuilder::new(good).case_insensitive(true).size_limit(4 << 20).build().ok()).flatten();
         let rules = if c.rules.trim().is_empty() { None } else { robtic_rules::parse(&c.rules).ok() };
-        Self { template_id: t.template_id.clone(), name: t.name.clone(), words: WordMatcher::new(&c.words, &allow), regex, conditions: c.conditions.clone(), rules }
+        // A profile template's words are for names and profiles, never for messages.
+        let profile = c.native == Some(NativeRule::Profile);
+        let (msg_words, profile_words) = if profile { (WordMatcher::new(&[], &[]), WordMatcher::new(&c.words, &allow)) } else { (WordMatcher::new(&c.words, &allow), WordMatcher::new(&[], &[])) };
+        let mention_limit = c.conditions.iter().find_map(|x| if let Condition::Mentions { max } = x { Some((*max).clamp(1, 50) as u8) } else { None }).unwrap_or(5);
+        Self {
+            template_id: t.template_id.clone(), name: t.name.clone(), native: c.native, mention_limit, profile_words, words: msg_words,
+            regex: if profile { None } else { regex }, conditions: c.conditions.clone(), rules,
+        }
+    }
+
+    /// A member's name or profile text against a profile template (on join and on change). No message to delete.
+    pub fn check_profile(&self, texts: &[&str], actions: &Actions) -> Option<Verdict> {
+        if self.native != Some(NativeRule::Profile) {
+            return None;
+        }
+        let hit = texts.iter().find_map(|t| self.profile_words.find(t))?;
+        let planned = summary_actions(actions).into_iter().filter(|p| !matches!(p, Planned::Delete)).collect();
+        Some(Verdict { template_id: self.template_id.clone(), template: self.name.clone(), reason: format!("name: {hit}"), actions: planned })
     }
 
     /// Strike names the rules ask about (`member.strikes("caps", 1h)`), so the engine can fetch them once per message.

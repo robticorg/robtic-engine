@@ -30,8 +30,16 @@ crates/
 - Member joins: rules with `when member_join` (raid guard), using a join counter.
 - **Dry-run by default**: logs `DRY RUN — would act: …` instead of acting, unless `ENGINE_DRY_RUN=0`.
 
-Not yet: message edits, member profile updates, lock / raid mode (logged only), the Discord AutoMod planner (pushing
-Open templates into Discord's own AutoMod rules), Cyrillic look-alike letters, analytics events.
+- **Message edits** are checked like new messages (without counting toward flood limits).
+- **Names & profiles**: templates with the `profile` Discord rule check usernames, display names and nicknames on join
+  and on change (the engine does it: Discord's member-profile rule isn't in the API library).
+- **Discord AutoMod planner** (`planner.rs`): templates asking for Discord's **spam**, **mention spam** or **word
+  presets** rule get a real Discord AutoMod rule named `Robtic · <template>` (actions, alert channel, timeout,
+  exemptions from the server's settings). Re-planned every minute; only `Robtic · ` rules are ever touched; AutoMod
+  off → removed. Needs Manage Server.
+
+Not yet: lock / raid mode (logged only), Open word lists packed into Discord keyword rules (they run on the engine —
+Discord's limit is 6 keyword rules), Cyrillic look-alike letters, analytics events.
 
 ## Configuration
 
@@ -66,4 +74,5 @@ docker build -t robtic-engine .
 ## Deploy
 
 Push to `main` → GitHub Actions runs the tests and pushes `ghcr.io/robticorg/robtic-engine:production` (private).
-It is **not in the robtic-bots stack yet**; add it when AutoMod leaves "coming soon".
+Then the `redeploy` job calls the robtic-bots stack webhook: the engine runs as the `robtic-engine` container
+(`infra/docker/compose/portainer-robtic-bots.yml` in robtic-system), with `ENGINE_DRY_RUN=0`.

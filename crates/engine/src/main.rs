@@ -10,6 +10,7 @@
 mod api;
 mod config;
 mod counters;
+mod planner;
 mod process;
 mod secure_config;
 mod store;
@@ -20,6 +21,7 @@ use std::sync::Arc;
 use twilight_cache_inmemory::{DefaultInMemoryCache, ResourceType};
 use twilight_gateway::{create_recommended, CloseFrame, Config as GatewayConfig, Event, EventTypeFlags, Intents, Shard, StreamExt as _};
 use twilight_http::Client;
+use robtic_rules::When;
 
 const EVENTS: EventTypeFlags = EventTypeFlags::READY
     .union(EventTypeFlags::GUILD_CREATE)
@@ -32,7 +34,9 @@ const EVENTS: EventTypeFlags = EventTypeFlags::READY
     .union(EventTypeFlags::CHANNEL_UPDATE)
     .union(EventTypeFlags::CHANNEL_DELETE)
     .union(EventTypeFlags::MESSAGE_CREATE)
-    .union(EventTypeFlags::MEMBER_ADD);
+    .union(EventTypeFlags::MESSAGE_UPDATE)
+    .union(EventTypeFlags::MEMBER_ADD)
+    .union(EventTypeFlags::MEMBER_UPDATE);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -67,6 +71,9 @@ async fn main() -> Result<()> {
     let http = Arc::new(Client::new(cfg.discord_token.clone()));
     let cache = Arc::new(DefaultInMemoryCache::builder().resource_types(ResourceType::GUILD | ResourceType::ROLE | ResourceType::CHANNEL).build());
     let engine = Arc::new(process::Engine::new(http.clone(), cache.clone(), store::Store::new(db), counters::Counters::new(redis), cfg.dry_run));
+
+    // Discord's own AutoMod rules (spam, mention spam, word presets) for the templates that ask for them.
+    tokio::spawn(planner::run(engine.clone()));
 
     // Internal API.
     let listener = tokio::net::TcpListener::bind(&cfg.http_addr).await?;
@@ -116,7 +123,16 @@ async fn run_shard(mut shard: Shard, engine: Arc<process::Engine>, cache: Arc<De
             }
             Event::MessageCreate(m) => {
                 let engine = engine.clone();
-                tokio::spawn(async move { engine.on_message(&m.0).await });
+                tokio::spawn(async move { engine.on_message(&m.0, When::Message).await });
+            }
+            // An edit is checked like a new message (so a bad word can't be edited in), without counting as one.
+            Event::MessageUpdate(m) => {
+                let engine = engine.clone();
+                tokio::spawn(async move { engine.on_message(&m.0, When::MessageEdit).await });
+            }
+            Event::MemberUpdate(m) => {
+                let engine = engine.clone();
+                tokio::spawn(async move { engine.on_member_update(&m).await });
             }
             Event::MemberAdd(m) => {
                 let engine = engine.clone();

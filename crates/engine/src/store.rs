@@ -38,6 +38,19 @@ impl Store {
         self.db.collection(name)
     }
 
+    /// Every server with an AutoMod switch (on or off): the planner keeps their Discord rules in line.
+    pub async fn automod_guilds(&self) -> Result<Vec<u64>> {
+        use futures_util::TryStreamExt;
+        let mut cur = self.col("guildfeatures").find(doc! { "key": "automod" }).projection(doc! { "guildId": 1 }).await?;
+        let mut out = Vec::new();
+        while let Some(d) = cur.try_next().await? {
+            if let Some(id) = d.get_str("guildId").ok().and_then(|g| g.parse().ok()) {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn ping(&self) -> bool {
         self.db.run_command(doc! { "ping": 1 }).await.is_ok()
     }
