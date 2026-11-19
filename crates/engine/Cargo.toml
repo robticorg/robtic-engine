@@ -23,3 +23,5 @@ twilight-cache-inmemory = "0.16"
 mongodb = "3"
 redis = { version = "0.27", features = ["tokio-comp"] }
 axum = "0.8"
+aes-gcm = "0.10"
+base64 = "0.22"

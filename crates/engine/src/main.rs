@@ -11,6 +11,7 @@ mod api;
 mod config;
 mod counters;
 mod process;
+mod secure_config;
 mod store;
 
 use anyhow::Result;
@@ -36,8 +37,19 @@ const EVENTS: EventTypeFlags = EventTypeFlags::READY
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,twilight_gateway=warn,twilight_http_ratelimiting=warn".into())).init();
-    let cfg = config::Config::from_env()?;
+    let mut cfg = config::Config::from_env()?;
     tracing::info!(dry_run = cfg.dry_run, "Robtic Engine {} starting", env!("CARGO_PKG_VERSION"));
+    if let Some(store) = &cfg.config_store {
+        match secure_config::read_env(&store.uri, &store.key, &store.collection, &store.bot, &store.token_key).await {
+            Ok(Some(token)) => {
+                cfg.discord_token = token;
+                tracing::info!("using the token saved in the admin console ({}/{})", store.bot, store.token_key);
+            }
+            Ok(None) => tracing::info!("no token in the admin console's config store — using the environment"),
+            Err(e) => tracing::warn!("reading the config store failed ({e}) — using the environment"),
+        }
+    }
+    anyhow::ensure!(!cfg.discord_token.is_empty(), "no Discord token: set ENGINE_DISCORD_TOKEN, or ROBTIC_CONFIG_MONGO_URI + ROBTIC_CONFIG_KEY");
 
     let mongo = mongodb::Client::with_uri_str(&cfg.mongodb_uri).await?;
     let db = mongo.default_database().unwrap_or_else(|| mongo.database("robtic"));

@@ -37,7 +37,8 @@ Open templates into Discord's own AutoMod rules), Cyrillic look-alike letters, a
 
 | Variable | |
 |---|---|
-| `ENGINE_DISCORD_TOKEN` (or `ROBTIC_SYSTEM_DISCORD_TOKEN`) | The System bot token |
+| `ROBTIC_CONFIG_MONGO_URI` + `ROBTIC_CONFIG_KEY` | The admin console's config store: the engine reads the System bot's **real** token from it (`discord_bot_config`, `_id: system`, `env.MainBotToken`, AES-256-GCM) — same as the System bot. Preferred |
+| `ENGINE_DISCORD_TOKEN` (or `ROBTIC_SYSTEM_DISCORD_TOKEN` / `MainBotToken`) | Fallback token when the config store has none |
 | `ENGINE_MONGODB_URI` (or `ROBTIC_MONGODB_URI`) | The bot database (`robtic`) |
 | `ENGINE_REDIS_URL` (or `ROBTIC_REDIS_URL`) | Strikes + moderation queue (optional, both off without it) |
 | `ENGINE_HTTP_ADDR` | Internal API, default `0.0.0.0:8790` |
