@@ -1868,6 +1868,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "robtic-rrl-wasm"
+version = "0.1.0"
+dependencies = [
+ "robtic-rrl",
+ "serde_json",
+]
+
+[[package]]
 name = "robtic-rules"
 version = "0.1.0"
 dependencies = [

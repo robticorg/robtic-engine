@@ -1,0 +1,14 @@
+[package]
+name = "robtic-rrl-wasm"
+description = "The Robtic Rules 2 checker as a plain WebAssembly module, for the dashboard (browser and server)."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+robtic-rrl = { path = "../rrl" }
+serde_json.workspace = true
