@@ -1,0 +1,20 @@
+[package]
+name = "robtic-rrl"
+description = "Robtic Rules 2 (RRL): the plugin language. Lexer, parser, checker and the `rrl` CLI."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "rrl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rrl"
+path = "src/bin/rrl.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true

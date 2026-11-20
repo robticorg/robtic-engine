@@ -1,0 +1,32 @@
+# Boosts: the official Robtic plugin, in Robtic Rules 2.
+plugin "Boosts" for system
+version 1
+icon "rocket"
+description en "Thanks members who boost the server and gives them a role." ar "يشكر الأعضاء الذين يعززون الخادم ويمنحهم رتبة."
+
+input channel: channel "Thank-you channel" required
+input message: text = "Thanks for boosting, {member.mention}! 💜" "Message"
+input role: role "Extra role for boosters"
+
+store server.total_boosts: number = 0
+
+rule "Thank boosters"
+when boost
+then
+  set server.total_boosts = server.total_boosts + 1
+  send embed {
+    text: input.message
+    color: #f47fff
+    footer: en "Boost #{server.total_boosts}" ar "التعزيز رقم {server.total_boosts}"
+  } to input.channel
+  give role input.role
+
+rule "Take the role back"
+when boost_end
+then take role input.role
+
+test "a boost is thanked"
+  given input.channel = channel "boosts"
+  when boost
+  expect server.total_boosts = 1
+  expect send contains "Thanks"

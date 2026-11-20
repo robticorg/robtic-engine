@@ -1,0 +1,198 @@
+# Streaks: the official Robtic plugin, in Robtic Rules 2 (Documents/robtic_rules.md).
+# Same behaviour as the built-in feature: one claim per day in the chosen channels, a streak is lost when it isn't
+# claimed in time, staff can give a lost streak back, reward roles at milestones, an optional reminder DM.
+
+plugin "Streaks" for system
+version 1
+icon "flame"
+description en "Daily message streaks: talk once a day to keep your streak alive." ar "سلاسل يومية: تحدّث مرة كل يوم لتحافظ على سلسلتك."
+
+# ── Settings ──────────────────────────────────────────────────────────────────────────────────────
+
+## Streaks only count in these channels.
+input channels: channels "Channels that count" required
+## Empty: the milestone is posted where it was earned.
+input announce: channel "Milestone channel"
+input min_length: number = 5 "Shortest message that counts"
+input claim_every: duration = 1d "Time before the next claim"
+input lost_after: duration = 2d "Time before an unclaimed streak is lost"
+input return_window: duration = 24h "How long staff can give a lost streak back"
+## Administrators always can.
+input return_roles: roles "Who else can give a streak back"
+input break_on_timeout: bool = on "A timeout ends the streak"
+input break_on_leave: bool = off "Leaving the server ends the streak"
+input reminders: bool = on "DM a reminder 2 hours before a streak is lost"
+input points: number = 5 "Points per claim"
+input rewards: table "Reward roles"
+  days: number "Days"
+  role: role "Role"
+
+# ── What it remembers for each member ─────────────────────────────────────────────────────────────
+
+store member.streak: number = 0
+store member.best: number = 0
+store member.claimed: date
+store member.last_text: text
+store member.last_at: time
+store member.lost: number = 0
+store member.lost_until: time
+
+check is_staff = member.is_admin or member.has_role(input.return_roles)
+check fresh_text = not (lower(message.content) = lower(member.last_text) and now - member.last_at < 10s)
+
+# ── Counting ──────────────────────────────────────────────────────────────────────────────────────
+
+rule "Claim the daily streak"
+when message in input.channels
+if  not member.is_bot
+and message.length >= input.min_length
+and fresh_text
+and (member.streak = 0 or today - member.claimed >= input.claim_every)
+then
+  set member.streak = member.streak + 1
+  set member.best = max(member.best, member.streak)
+  set member.claimed = today
+  give points input.points en "Daily streak" ar "سلسلة يومية"
+  tier roles input.rewards at member.streak
+  start timer "lost" after input.lost_after
+  if input.reminders then start timer "remind" after input.lost_after - 2h
+  if member.streak in input.rewards.days
+    send embed {
+      text: en "🔥 {member.mention} reached a **{member.streak}-day** streak!" ar "🔥 {member.mention} وصل إلى سلسلة **{member.streak}** يوم!"
+      color: #f97316
+    } to input.announce or here
+  else
+    react :fire:
+
+# Runs after the claim rule, so repeating yourself within 10 seconds never counts.
+rule "Remember the last message"
+when message in input.channels
+if not member.is_bot
+then
+  set member.last_text = message.content
+  set member.last_at = now
+
+# ── Losing it ─────────────────────────────────────────────────────────────────────────────────────
+
+rule "Lost: not claimed in time"
+when timer "lost"
+if member.streak > 0
+then
+  set member.lost = member.streak
+  set member.lost_until = now + input.return_window
+  set member.streak = 0
+  tier roles input.rewards at 0
+  stop timer "remind"
+  dm member embed {
+    text: en "Your {member.lost}-day streak ended. Start a new one today!" ar "انتهت سلسلتك ({member.lost} يوم). ابدأ سلسلة جديدة اليوم!"
+    color: #ef4444
+  }
+
+rule "Reminder"
+when timer "remind"
+if member.streak > 0
+then dm member en "⏳ Your {member.streak}-day streak ends in 2 hours. Send a message to keep it!" ar "⏳ سلسلتك ({member.streak} يوم) تنتهي خلال ساعتين. أرسل رسالة لتحافظ عليها!"
+
+rule "Lost: timed out"
+when member_update
+if  input.break_on_timeout
+and member.timed_out
+and not member.was_timed_out
+and member.streak > 0
+then
+  # A punishment can't be given back.
+  set member.lost = 0
+  set member.streak = 0
+  tier roles input.rewards at 0
+  stop timer "lost"
+  stop timer "remind"
+
+rule "Lost: left the server"
+when member_leave
+if input.break_on_leave
+then clear member
+
+# ── Commands (registered only on servers that install the plugin) ─────────────────────────────────
+
+command "streak" en "View a daily streak" ar "عرض السلسلة اليومية"
+  option user: member "Who (defaults to you)"
+
+command "streak-top" en "The top 5 daily streaks" ar "أعلى 5 سلاسل يومية"
+
+command "streak-return" en "Give back a streak that was just lost" ar "إرجاع سلسلة انتهت للتو"
+  option user: member "Whose streak" required
+
+rule "/streak"
+when command "streak"
+then
+  let target = option.user or member
+  reply embed {
+    title: en "{target.name}'s streak" ar "سلسلة {target.name}"
+    text: en "🔥 **{target.streak}** {plural(target.streak, \"day\", \"days\")} · best **{target.best}**" ar "🔥 **{target.streak}** يوم · الأفضل **{target.best}**"
+    footer: if target.streak > 0 then en "Next claim {target.claimed + input.claim_every}" ar "المطالبة التالية {target.claimed + input.claim_every}" else en "No streak yet" ar "لا توجد سلسلة بعد"
+    color: #f97316
+  }
+
+rule "/streak-top"
+when command "streak-top"
+then
+  reply embed {
+    title: en "Top streaks" ar "أعلى السلاسل"
+    text: top(member.streak, 5) as "{rank}. {name} — {value}"
+    color: #f97316
+  }
+
+rule "/streak-return"
+when command "streak-return"
+then
+  if not is_staff
+    reply en "You can't give streaks back." ar "لا يمكنك إرجاع السلاسل." private
+  else if option.user.lost = 0 or now >= option.user.lost_until
+    reply en "{option.user.name} has no streak to give back." ar "لا توجد سلسلة لإرجاعها لـ {option.user.name}." private
+  else
+    set option.user.streak = option.user.lost
+    set option.user.claimed = today
+    set option.user.lost = 0
+    tier roles input.rewards at option.user.streak to option.user
+    start timer "lost" after input.lost_after for option.user
+    reply en "Gave {option.user.mention} their {option.user.streak}-day streak back." ar "تم إرجاع سلسلة {option.user.mention} ({option.user.streak} يوم)."
+
+# ── Tests ─────────────────────────────────────────────────────────────────────────────────────────
+
+test "the first message starts a streak"
+  given input.channels = [channel "general"]
+  when message "hello everyone" in channel "general"
+  expect member.streak = 1
+  expect reaction
+
+test "only one claim a day"
+  given input.channels = [channel "general"]
+  given member.streak = 3
+  given member.claimed = today
+  when message "hello again" in channel "general"
+  expect member.streak = 3
+
+test "repeating yourself fast doesn't count"
+  given input.channels = [channel "general"]
+  when message "same text" in channel "general"
+  wait 1d
+  given member.last_at = now
+  when message "same text" in channel "general"
+  expect member.streak = 1
+
+test "a lost streak can be given back"
+  given input.channels = [channel "general"]
+  let sara = member "Sara"
+  when message "good morning" in channel "general" by sara
+  wait 2d
+  expect sara.streak = 0
+  expect sara.lost = 1
+  given member.is_admin = on
+  when command "streak-return" with user = sara
+  expect sara.streak = 1
+  expect reply contains "back"
+
+test "members can't give streaks back"
+  let sara = member "Sara"
+  when command "streak-return" with user = sara
+  expect reply contains "can't"

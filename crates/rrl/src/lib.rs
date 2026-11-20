@@ -1,0 +1,80 @@
+//! Robtic Rules 2 (RRL): the plugin language. The reference is `Documents/robtic_rules.md`.
+//!
+//! ```text
+//! source ──► lexer ──► parser ──► AST ──► checker ──► Report (errors, warnings, permissions)
+//! ```
+//!
+//! The evaluator and test runner come next; they run the same AST the checker approved.
+
+pub mod ast;
+pub mod check;
+pub mod lexer;
+pub mod parser;
+
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+/// One problem, at a line and column, worded for the person writing the plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Diagnostic {
+    pub severity: Severity,
+    pub line: usize,
+    pub col: usize,
+    pub message: String,
+}
+
+impl Diagnostic {
+    pub fn error(line: usize, col: usize, message: impl Into<String>) -> Self {
+        Self { severity: Severity::Error, line, col, message: message.into() }
+    }
+    pub fn warning(line: usize, col: usize, message: impl Into<String>) -> Self {
+        Self { severity: Severity::Warning, line, col, message: message.into() }
+    }
+}
+
+impl std::fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        };
+        write!(f, "{}:{}  {:<7}  {}", self.line, self.col, s, self.message)
+    }
+}
+
+/// Everything the checker found.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Report {
+    pub diagnostics: Vec<Diagnostic>,
+    /// What the plugin asks to do, shown before install (worked out from the code).
+    pub permissions: Vec<String>,
+}
+
+impl Report {
+    pub fn errors(&self) -> impl Iterator<Item = &Diagnostic> {
+        self.diagnostics.iter().filter(|d| d.severity == Severity::Error)
+    }
+    pub fn warnings(&self) -> impl Iterator<Item = &Diagnostic> {
+        self.diagnostics.iter().filter(|d| d.severity == Severity::Warning)
+    }
+    pub fn ok(&self) -> bool {
+        self.errors().next().is_none()
+    }
+}
+
+/// Reads and checks a plugin. Returns the tree only when it parsed; the report holds every problem.
+pub fn check_source(src: &str) -> (Option<ast::Plugin>, Report) {
+    match lexer::lex(src).and_then(|t| parser::parse(t)) {
+        Ok(plugin) => {
+            let report = check::check(&plugin);
+            (Some(plugin), report)
+        }
+        Err(d) => (None, Report { diagnostics: vec![d], permissions: vec![] }),
+    }
+}
