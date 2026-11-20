@@ -70,11 +70,15 @@ impl Report {
 
 /// Reads and checks a plugin. Returns the tree only when it parsed; the report holds every problem.
 pub fn check_source(src: &str) -> (Option<ast::Plugin>, Report) {
-    match lexer::lex(src).and_then(|t| parser::parse(t)) {
-        Ok(plugin) => {
-            let report = check::check(&plugin);
-            (Some(plugin), report)
-        }
-        Err(d) => (None, Report { diagnostics: vec![d], permissions: vec![] }),
+    let tokens = match lexer::lex(src) {
+        Ok(t) => t,
+        Err(d) => return (None, Report { diagnostics: vec![d], permissions: vec![] }),
+    };
+    // Every broken item is reported; the checker runs once the whole file reads.
+    let (plugin, errors) = parser::parse_all(tokens);
+    if !errors.is_empty() {
+        return (None, Report { diagnostics: errors, permissions: vec![] });
     }
+    let report = check::check(&plugin);
+    (Some(plugin), report)
 }

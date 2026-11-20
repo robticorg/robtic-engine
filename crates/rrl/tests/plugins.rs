@@ -129,3 +129,13 @@ fn test_only_names() {
 fn ban_is_refused() {
     has_error("rule \"x\"\nwhen message\nthen ban\n", "Plugins can't ban members");
 }
+
+#[test]
+fn every_broken_item_is_reported() {
+    // Three broken items, each reported at its own line; the good rule between them doesn't hide anything.
+    let src = format!("{HEAD}rule \"a\"\nwhen message\nthen\n  if member.is_\n\nrule \"ok\"\nwhen message\nthen react :a:\n\ninput x channel \"X\"\n\nrule \"b\"\nwhen message\nthen give thing\n");
+    let (p, r) = check_source(&src);
+    assert!(p.is_none());
+    let lines: Vec<usize> = r.diagnostics.iter().map(|d| d.line).collect();
+    assert_eq!(lines, vec![6, 12, 16], "{}", show(&src));
+}

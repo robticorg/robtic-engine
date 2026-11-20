@@ -1,5 +1,6 @@
 //! Tokens → the plugin tree (`ast.rs`). Recursive descent, one function per piece of the grammar in
-//! `robtic_rules.md` §27. The first problem stops parsing; the checker then finds everything else.
+//! `robtic_rules.md` §27. A problem stops the item it's in (the rule, input, command…); parsing goes on at the next
+//! line that starts a new item, so a half-written file still shows every broken item at once.
 
 use crate::ast::*;
 use crate::lexer::{lex, Tok, Token};
@@ -7,9 +8,22 @@ use crate::Diagnostic;
 
 type R<T> = Result<T, Diagnostic>;
 
+/// The first problem only (the CLI's `ast`, and older callers).
 pub fn parse(tokens: Vec<Token>) -> R<Plugin> {
+    let (p, errors) = parse_all(tokens);
+    match errors.into_iter().next() {
+        Some(e) => Err(e),
+        None => Ok(p),
+    }
+}
+
+/// Every broken item's problem (one each, 50 at most), and the plugin as far as it could be read.
+pub fn parse_all(tokens: Vec<Token>) -> (Plugin, Vec<Diagnostic>) {
     Parser { t: tokens, pos: 0, in_test: false }.plugin()
 }
+
+/// How many broken items are reported before giving up.
+const MAX_PARSE_ERRORS: usize = 50;
 
 struct Parser {
     t: Vec<Token>,
@@ -144,111 +158,148 @@ impl Parser {
 
     // ── the file ──────────────────────────────────────────────────────────────────────────────────
 
-    fn plugin(&mut self) -> R<Plugin> {
+    fn plugin(&mut self) -> (Plugin, Vec<Diagnostic>) {
         let mut p = Plugin { span: self.span(), ..Default::default() };
         let mut docs: Vec<String> = vec![];
+        let mut errors: Vec<Diagnostic> = vec![];
         loop {
-            self.skip_newlines();
-            let span = self.span();
-            let word = match self.peek().clone() {
-                Tok::Eof => break,
-                Tok::Doc(d) => {
-                    self.bump();
-                    docs.push(d);
-                    self.end_line()?;
-                    continue;
-                }
-                Tok::Name(n) => n,
-                Tok::Indent => return self.err("This line is indented, but nothing above it opens a block."),
-                _ => return self.err("Expected a plugin line here: `input`, `store`, `rule`, `command`, `test`…"),
-            };
-            if word != "input" && !docs.is_empty() {
-                return Err(Diagnostic::error(span.line, span.col, "`##` help text must sit just above an `input`."));
-            }
-            self.bump();
-            match word.as_str() {
-                "plugin" => {
-                    p.header_spans.push(("plugin".into(), span));
-                    p.name = self.quoted("the plugin's name")?;
-                    self.expect_name("for", "after the plugin's name, then the bot: `plugin \"Streaks\" for system`")?;
-                    p.bot = self.ident(&format!("the bot it runs with ({BOTS_HINT})"))?;
-                    self.end_line()?;
-                }
-                "version" => {
-                    p.header_spans.push(("version".into(), span));
-                    match self.peek().clone() {
-                        Tok::Number(v) if v >= 1.0 && v.fract() == 0.0 => {
-                            self.bump();
-                            p.version = v as u32;
-                        }
-                        _ => return self.err("The version is a whole number, starting at 1."),
+            match self.item(&mut p, &mut docs) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(e) => {
+                    errors.push(e);
+                    if errors.len() >= MAX_PARSE_ERRORS {
+                        break;
                     }
-                    self.end_line()?;
-                }
-                "icon" => {
-                    p.header_spans.push(("icon".into(), span));
-                    p.icon = Some(self.quoted("the icon's name")?);
-                    self.end_line()?;
-                }
-                "description" => {
-                    p.header_spans.push(("description".into(), span));
-                    p.description = Some(self.text()?);
-                    self.end_line()?;
-                }
-                "input" => {
-                    let doc = if docs.is_empty() { None } else { Some(docs.join(" ")) };
                     docs.clear();
-                    p.inputs.push(self.input(doc, span)?);
-                }
-                "list" => p.lists.push(self.list(span)?),
-                "store" => p.stores.push(self.store(span)?),
-                "check" => {
-                    let name = self.ident("the check's name")?;
-                    self.expect_sym("=", "after the check's name")?;
-                    let expr = self.expr()?;
-                    self.end_line()?;
-                    p.checks.push(Check { name, expr, span });
-                }
-                "command" => p.commands.push(self.command(span)?),
-                "form" => p.forms.push(self.form(span)?),
-                "rule" => p.rules.push(self.rule(span)?),
-                "test" => {
-                    self.in_test = true;
-                    let t = self.test(span);
                     self.in_test = false;
-                    p.tests.push(t?);
+                    self.recover();
                 }
-                "migrate" => {
-                    self.expect_name("from", "after `migrate`: `migrate from 1`")?;
-                    let from = match self.peek().clone() {
-                        Tok::Number(v) if v >= 1.0 && v.fract() == 0.0 => {
-                            self.bump();
-                            v as u32
-                        }
-                        _ => return self.err("Expected the old version number."),
-                    };
-                    self.end_line()?;
-                    if !matches!(self.peek(), Tok::Indent) {
-                        return self.err("Put what the migration does on indented lines under it.");
-                    }
-                    let body = self.block()?;
-                    p.migrations.push(Migration { from, body, span });
-                }
-                "use" => {
-                    let module = self.quoted("the module's name")?;
-                    self.end_line()?;
-                    p.uses.push(Use { module, span });
-                }
-                "when" | "if" | "then" | "and" | "or" => {
-                    return Err(Diagnostic::error(span.line, span.col, format!("`{word}` belongs to a rule. Start the rule with `rule \"Name\"` on the line above.")));
-                }
-                _ => return Err(Diagnostic::error(span.line, span.col, format!("`{word}` can't start a line here. Expected `input`, `store`, `check`, `command`, `form`, `rule`, `test`…"))),
             }
         }
-        if !docs.is_empty() {
-            return self.err("`##` help text must sit just above an `input`.");
+        if !docs.is_empty() && errors.is_empty() {
+            errors.push(self.err::<()>("`##` help text must sit just above an `input`.").unwrap_err());
         }
-        Ok(p)
+        (p, errors)
+    }
+
+    /// After a problem: skip to the next line that starts at the left edge with a word or `##` (a new item).
+    fn recover(&mut self) {
+        // Always move on at least one token, so a problem at an item's first word can't repeat forever.
+        if !matches!(self.peek(), Tok::Eof) {
+            self.bump();
+        }
+        loop {
+            let t = &self.t[self.pos];
+            match &t.tok {
+                Tok::Eof => return,
+                Tok::Name(_) | Tok::Doc(_) if t.col == 1 && self.pos > 0 && matches!(self.t[self.pos - 1].tok, Tok::Newline | Tok::Dedent) => return,
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    /// One top-level item. `true` at the end of the file.
+    fn item(&mut self, p: &mut Plugin, docs: &mut Vec<String>) -> R<bool> {
+        self.skip_newlines();
+        let span = self.span();
+        let word = match self.peek().clone() {
+            Tok::Eof => return Ok(true),
+            Tok::Doc(d) => {
+                self.bump();
+                docs.push(d);
+                self.end_line()?;
+                return Ok(false);
+            }
+            Tok::Name(n) => n,
+            Tok::Indent => return self.err("This line is indented, but nothing above it opens a block."),
+            _ => return self.err("Expected a plugin line here: `input`, `store`, `rule`, `command`, `test`…"),
+        };
+        if word != "input" && !docs.is_empty() {
+            return Err(Diagnostic::error(span.line, span.col, "`##` help text must sit just above an `input`."));
+        }
+        self.bump();
+        match word.as_str() {
+            "plugin" => {
+                p.header_spans.push(("plugin".into(), span));
+                p.name = self.quoted("the plugin's name")?;
+                self.expect_name("for", "after the plugin's name, then the bot: `plugin \"Streaks\" for system`")?;
+                p.bot = self.ident(&format!("the bot it runs with ({BOTS_HINT})"))?;
+                self.end_line()?;
+            }
+            "version" => {
+                p.header_spans.push(("version".into(), span));
+                match self.peek().clone() {
+                    Tok::Number(v) if v >= 1.0 && v.fract() == 0.0 => {
+                        self.bump();
+                        p.version = v as u32;
+                    }
+                    _ => return self.err("The version is a whole number, starting at 1."),
+                }
+                self.end_line()?;
+            }
+            "icon" => {
+                p.header_spans.push(("icon".into(), span));
+                p.icon = Some(self.quoted("the icon's name")?);
+                self.end_line()?;
+            }
+            "description" => {
+                p.header_spans.push(("description".into(), span));
+                p.description = Some(self.text()?);
+                self.end_line()?;
+            }
+            "input" => {
+                let doc = if docs.is_empty() { None } else { Some(docs.join(" ")) };
+                docs.clear();
+                p.inputs.push(self.input(doc, span)?);
+            }
+            "list" => p.lists.push(self.list(span)?),
+            "store" => p.stores.push(self.store(span)?),
+            "check" => {
+                let name = self.ident("the check's name")?;
+                self.expect_sym("=", "after the check's name")?;
+                let expr = self.expr()?;
+                self.end_line()?;
+                p.checks.push(Check { name, expr, span });
+            }
+            "command" => p.commands.push(self.command(span)?),
+            "form" => p.forms.push(self.form(span)?),
+            "rule" => p.rules.push(self.rule(span)?),
+            "test" => {
+                self.in_test = true;
+                let t = self.test(span);
+                self.in_test = false;
+                p.tests.push(t?);
+            }
+            "migrate" => {
+                self.expect_name("from", "after `migrate`: `migrate from 1`")?;
+                let from = match self.peek().clone() {
+                    Tok::Number(v) if v >= 1.0 && v.fract() == 0.0 => {
+                        self.bump();
+                        v as u32
+                    }
+                    _ => return self.err("Expected the old version number."),
+                };
+                self.end_line()?;
+                if !matches!(self.peek(), Tok::Indent) {
+                    return self.err("Put what the migration does on indented lines under it.");
+                }
+                let body = self.block()?;
+                p.migrations.push(Migration { from, body, span });
+            }
+            "use" => {
+                let module = self.quoted("the module's name")?;
+                self.end_line()?;
+                p.uses.push(Use { module, span });
+            }
+            "when" | "if" | "then" | "and" | "or" => {
+                return Err(Diagnostic::error(span.line, span.col, format!("`{word}` belongs to a rule. Start the rule with `rule \"Name\"` on the line above.")));
+            }
+            _ => return Err(Diagnostic::error(span.line, span.col, format!("`{word}` can't start a line here. Expected `input`, `store`, `check`, `command`, `form`, `rule`, `test`…"))),
+        }
+        Ok(false)
     }
 
     fn input(&mut self, doc: Option<String>, span: Span) -> R<Input> {
@@ -520,7 +571,7 @@ impl Parser {
                 } else if matches!(self.peek(), Tok::Newline) {
                     self.bump();
                     if !matches!(self.peek(), Tok::Indent) {
-                        return self.err("Put what happens on indented lines under the `if`, or write `if … then …` on one line.");
+                        return Err(Diagnostic::error(span.line, span.col, "Put what happens on indented lines under the `if`, or write `if … then …` on one line."));
                     }
                     let then = self.block()?;
                     Ok((Stmt::If { cond, then, otherwise: vec![], has_else: false, else_if: false, span }, true))
