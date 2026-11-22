@@ -790,12 +790,17 @@ pub async fn on_member_update(e: &Arc<Engine>, m: &MemberUpdate) {
             dispatch(e, guild, EventData { kind: "tag_change".into(), member: Some(id.clone()), ..Default::default() }, members.clone(), Origin::None, None).await;
         }
     }
-    if let Some(b) = before {
-        if !b.booster && info.is_booster {
-            dispatch(e, guild, EventData { kind: "boost".into(), member: Some(id), ..Default::default() }, members, Origin::None, None).await;
-        } else if b.booster && !info.is_booster {
-            dispatch(e, guild, EventData { kind: "boost_end".into(), member: Some(id), ..Default::default() }, members, Origin::None, None).await;
-        }
+    // A member not seen before (say, after a restart) whose boost began in the last two minutes has just boosted:
+    // Discord sets `premium_since` to that moment.
+    let fresh_boost = secs(m.premium_since).is_some_and(|t| now() - t < 120.0);
+    let started = match &before {
+        Some(b) => !b.booster && info.is_booster,
+        None => fresh_boost,
+    };
+    if started {
+        dispatch(e, guild, EventData { kind: "boost".into(), member: Some(id), ..Default::default() }, members, Origin::None, None).await;
+    } else if before.as_ref().is_some_and(|b| b.booster && !info.is_booster) {
+        dispatch(e, guild, EventData { kind: "boost_end".into(), member: Some(id), ..Default::default() }, members, Origin::None, None).await;
     }
 }
 
