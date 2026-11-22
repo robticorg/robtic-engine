@@ -114,6 +114,11 @@ impl Plugins {
         r.hget(format!("robtic:plugins:tags:{guild}"), user).await.ok().flatten()
     }
 
+    async fn has_saved_tags(&self, guild: u64) -> bool {
+        let Some(mut r) = self.redis.clone() else { return false };
+        r.exists(format!("robtic:plugins:tags:{guild}")).await.unwrap_or(false)
+    }
+
     async fn save_tags(&self, guild: u64, tags: &[(u64, String)]) {
         if self.mode != Mode::On || tags.is_empty() {
             return;
@@ -1093,6 +1098,9 @@ pub async fn tag_sweep(e: Arc<Engine>) {
         if plugins.is_empty() {
             continue;
         }
+        // The first look at a server only records who wears what: a plugin moved from the built-in feature finds the
+        // roles already given, and shouldn't log every wearer as new.
+        let first_look = !e.plugins.has_saved_tags(guild).await;
         let mut after = 0u64;
         let mut changed = 0usize;
         loop {
@@ -1124,7 +1132,7 @@ pub async fn tag_sweep(e: Arc<Engine>) {
                 };
                 let before = e.plugins.saved_tag(guild, user).await.unwrap_or_default();
                 seen_now.push((user, tag.clone()));
-                if before == tag {
+                if before == tag || first_look {
                     continue;
                 }
                 let Ok(member) = serde_json::from_value::<twilight_model::guild::Member>(raw.clone()) else { continue };
@@ -1143,7 +1151,7 @@ pub async fn tag_sweep(e: Arc<Engine>) {
                 break;
             }
         }
-        tracing::info!(guild, changed, "server tag catch-up done");
+        tracing::info!(guild, changed, first_look, "server tag catch-up done");
     }
 }
 
