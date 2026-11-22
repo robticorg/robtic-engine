@@ -900,6 +900,12 @@ impl<'a> Checker<'a> {
                     self.member_target(a, ctx);
                 }
             }
+            "update" => {
+                self.perm(Perm::Send, "Send messages");
+                if !matches!(ctx.event.as_str(), "button" | "select") {
+                    self.error(a.span, "`update` replaces the message whose button or menu was used, so it only works in button and select rules.");
+                }
+            }
             "show_form" => {
                 let id = a.name.clone().unwrap_or_default();
                 self.form_shown.insert(id.clone());
@@ -1554,6 +1560,22 @@ impl<'a> Checker<'a> {
                 }
                 Ty::Bool
             }
+            "lookup" => {
+                self.arity(args, 3, span, n);
+                if tys.len() == 3 {
+                    match (&tys[0], &tys[1]) {
+                        (Ty::List(v), Ty::List(k)) => {
+                            if !tys[2].fits(k) {
+                                self.error(args[2].span, format!("`lookup` looks for {} among the keys, not {}.", k.describe(), tys[2].describe()));
+                            }
+                            return (**v).clone();
+                        }
+                        (Ty::Unknown, _) | (_, Ty::Unknown) => return Ty::Unknown,
+                        _ => self.error(span, "`lookup` takes two lists and a key: `lookup(input.milestones.points, input.milestones.days, member.streak)`."),
+                    }
+                }
+                Ty::Unknown
+            }
             "plural" => {
                 self.arity(args, 3, span, n);
                 if tys.len() == 3 && (!tys[0].fits(&Ty::Number) || !tys[1].fits(&Ty::Text) || !tys[2].fits(&Ty::Text)) {
@@ -1716,7 +1738,7 @@ const BUILTIN_SERVER: &[&str] = &["id", "name", "member_count", "boosts", "boost
 const BUILTIN_MESSAGE: &[&str] = &[
     "content", "language", "length", "words", "lines", "emoji_count", "mention_count", "role_mentions", "link_count", "invites", "attachments", "caps_ratio", "links", "has_image", "is_reply", "is_forwarded", "matches",
 ];
-const FUNCTIONS: &[&str] = &["max", "min", "round", "random", "choose", "lower", "upper", "normalize", "length", "any_word", "plural", "top"];
+const FUNCTIONS: &[&str] = &["max", "min", "round", "random", "choose", "lower", "upper", "normalize", "length", "any_word", "plural", "lookup", "top"];
 const RESERVED: &[&str] = &[
     "member", "message", "channel", "server", "input", "list", "option", "answer", "value", "emoji", "minutes", "row", "here", "now", "today", "yesterday", "on", "off", "yes", "no", "true", "false", "and", "or", "not", "if", "then", "else", "in",
 ];

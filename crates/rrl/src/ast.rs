@@ -168,6 +168,7 @@ impl Stmt {
 /// | reply | message, private, duration (`for`), buttons |
 /// | send | message, target (channel), buttons, value (`as row.post`: edit the message kept there, or post and keep it) |
 /// | dm | target (member), message, buttons |
+/// | update | message, buttons: replaces the message whose button or menu was used |
 /// | react | value (emoji) |
 /// | give_role / take_role | value (role), duration (`for`), target (`to` / `from`) |
 /// | tier_roles | value (table), extra (`at`), target (`to`) |

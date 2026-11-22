@@ -15,8 +15,8 @@ fn streaks_is_clean() {
     assert!(r.diagnostics.is_empty(), "streaks.rrl:\n{}", show(src));
     let p = p.unwrap();
     assert_eq!(p.name, "Streaks");
-    assert_eq!(p.rules.len(), 9);
-    assert_eq!(p.tests.len(), 5);
+    assert_eq!(p.rules.len(), 11);
+    assert_eq!(p.tests.len(), 7);
     assert_eq!(
         r.permissions,
         vec![

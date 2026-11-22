@@ -22,7 +22,10 @@ input return_roles: roles "Who else can give a streak back"
 input break_on_timeout: bool = on "A timeout ends the streak"
 input break_on_leave: bool = off "Leaving the server ends the streak"
 input reminders: bool = on "DM a reminder 2 hours before a streak is lost"
-input points: number = 5 "Points per claim"
+## Points paid when a streak reaches one of these days (once per streak).
+input milestones: table "Points at milestones"
+  days: number "Days"
+  points: number "Points"
 input rewards: table "Reward roles"
   days: number "Days"
   role: role "Role"
@@ -52,7 +55,7 @@ then
   set member.streak = member.streak + 1
   set member.best = max(member.best, member.streak)
   set member.claimed = today
-  give points input.points en "Daily streak" ar "سلسلة يومية"
+  give points lookup(input.milestones.points, input.milestones.days, member.streak) en "{member.streak}-day streak" ar "سلسلة {member.streak} يوم"
   tier roles input.rewards at member.streak
   start timer "lost" after input.lost_after
   if input.reminders then start timer "remind" after input.lost_after - 2h
@@ -137,10 +140,28 @@ rule "/streak-top"
 when command "streak-top"
 then
   reply embed {
-    title: en "Top streaks" ar "أعلى السلاسل"
-    text: top(member.streak, 5) as "{rank}. {name} — {value}"
+    title: en "Top streaks in {server.name}" ar "أعلى السلاسل في {server.name}"
+    text: top(member.streak, 5) as "**{rank}.** {mention} — {value} 🔥"
     color: #f97316
-  }
+  } with button "top-best" en "🏆 Best" ar "🏆 الأفضل" secondary
+
+rule "Top: current streaks"
+when button "top-current"
+then
+  update embed {
+    title: en "Top streaks in {server.name}" ar "أعلى السلاسل في {server.name}"
+    text: top(member.streak, 5) as "**{rank}.** {mention} — {value} 🔥"
+    color: #f97316
+  } with button "top-best" en "🏆 Best" ar "🏆 الأفضل" secondary
+
+rule "Top: best streaks"
+when button "top-best"
+then
+  update embed {
+    title: en "Best streaks in {server.name}" ar "أفضل السلاسل في {server.name}"
+    text: top(member.best, 5) as "**{rank}.** {mention} — {value} 🔥"
+    color: #f97316
+  } with button "top-current" en "🔥 Current" ar "🔥 الحالية" primary
 
 rule "/streak-return"
 when command "streak-return"
@@ -164,6 +185,21 @@ test "the first message starts a streak"
   when message "hello everyone" in channel "general"
   expect member.streak = 1
   expect reaction
+
+test "a claim the next day continues the streak"
+  given input.channels = [channel "general"]
+  given member.streak = 6
+  given member.claimed = yesterday
+  when message "day seven" in channel "general"
+  expect member.streak = 7
+
+test "the top switches between current and best"
+  given member.streak = 2
+  given member.best = 9
+  when command "streak-top"
+  expect reply contains "2 🔥"
+  when button "top-best"
+  expect update contains "9 🔥"
 
 test "only one claim a day"
   given input.channels = [channel "general"]

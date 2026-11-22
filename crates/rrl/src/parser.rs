@@ -606,6 +606,11 @@ impl Parser {
                     }
                 }
             }
+            // `update <message>`: replaces the message whose button or menu was used.
+            "update" => {
+                a.message = Some(self.message()?);
+                self.buttons(&mut a)?;
+            }
             "send" => {
                 a.message = Some(self.message()?);
                 self.expect_name("to", "and where to send it: `send \"Hi\" to input.channel`")?;
@@ -819,7 +824,7 @@ impl Parser {
             }
             "wait" => Ok(TestStep::Wait { duration: self.expr()?, span }),
             "expect" => {
-                let is_action = matches!(self.peek(), Tok::Name(n) if matches!(n.as_str(), "nothing" | "reply" | "send" | "edit" | "dm" | "reaction" | "role"))
+                let is_action = matches!(self.peek(), Tok::Name(n) if matches!(n.as_str(), "nothing" | "reply" | "update" | "send" | "edit" | "dm" | "reaction" | "role"))
                     && (matches!(self.peek_at(1), Tok::Newline | Tok::Eof | Tok::Dedent) || self.is_name_at(1, "contains"));
                 if is_action {
                     let action = self.ident("")?;

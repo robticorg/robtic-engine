@@ -354,6 +354,8 @@ pub enum Effect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keep: Option<Keep>,
     },
+    /// Replaces the message whose button or menu was used.
+    Update { message: OutMessage },
     /// A message the plugin posted and kept (`delete row.post`), `"<channel id>/<message id>"`.
     DeleteMessage { reference: String },
     Dm { member: Id, message: OutMessage },
@@ -380,6 +382,7 @@ impl Effect {
     pub fn test_word(&self) -> &'static str {
         match self {
             Effect::Reply { .. } => "reply",
+            Effect::Update { .. } => "update",
             Effect::Send { keep: Some(Keep { existing: Some(_), .. }), .. } => "edit",
             Effect::Send { .. } => "send",
             Effect::Dm { .. } => "dm",
@@ -393,7 +396,7 @@ impl Effect {
     }
     pub fn message(&self) -> Option<&OutMessage> {
         match self {
-            Effect::Reply { message, .. } | Effect::Send { message, .. } | Effect::Dm { message, .. } => Some(message),
+            Effect::Reply { message, .. } | Effect::Send { message, .. } | Effect::Dm { message, .. } | Effect::Update { message } => Some(message),
             _ => None,
         }
     }
@@ -729,6 +732,10 @@ impl<'a> Run<'a> {
     fn action(&mut self, a: &Action, ctx: &mut Ctx) -> R<()> {
         let push = |r: &mut Self, e: Effect| r.st.effects.push(e);
         match a.kind.as_str() {
+            "update" => {
+                let message = self.out_message(a, ctx)?;
+                push(self, Effect::Update { message });
+            }
             "reply" => {
                 let message = self.out_message(a, ctx)?;
                 let delete_after = self.opt_secs(&a.duration, ctx)?;
@@ -1314,6 +1321,14 @@ impl<'a> Run<'a> {
                 };
                 Value::Bool(words.iter().map(|w| normalize(&self.show(w))).any(|w| !w.is_empty() && t.contains(&w)))
             }
+            // The value at the place where `keys` holds `key` (the first one), or empty.
+            "lookup" => match (get(0), get(1)) {
+                (Value::List(values), Value::List(keys)) => {
+                    let key = get(2);
+                    keys.iter().position(|k| self.same(k, &key)).and_then(|i| values.get(i).cloned()).unwrap_or(Value::Empty)
+                }
+                _ => Value::Empty,
+            },
             "plural" => {
                 let n = get(0).num().unwrap_or(0.0);
                 if n == 1.0 {

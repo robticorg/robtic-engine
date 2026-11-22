@@ -549,6 +549,12 @@ async fn perform(e: &Arc<Engine>, guild: u64, plugin: &str, origin: &Origin, res
             limited("send")?;
             discord::create_message(http, c, &body).await?;
         }
+        Effect::Update { message } => {
+            if let (Origin::Interaction { id, token, component: true }, false) = (origin, responder.answered) {
+                discord::interaction_callback(http, *id, token, &json!({ "type": 7, "data": message_json(plugin, message, 0) })).await?;
+                responder.answered = true;
+            }
+        }
         Effect::DeleteMessage { reference } => {
             if let Some((kc, km)) = reference.split_once('/').and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))) {
                 // Already deleted by hand is fine.

@@ -229,3 +229,20 @@ fn row_events_check_their_table() {
     assert!(errs(&format!("{table}rule \"r\"\nwhen row_added \"partners\"\nthen log row.nope\n")).contains("has no column `nope`"));
     assert_eq!(errs(&format!("{table}rule \"r\"\nwhen row_added \"partners\"\nif row.who in input.partners.who\nthen log row.who.mention\n")), "");
 }
+
+#[test]
+fn lookup_finds_the_matching_row() {
+    let body = "input milestones: table \"Milestones\"\n  days: number \"Days\"\n  points: number \"Points\"\nstore member.n: number = 0\nrule \"r\"\nwhen message\nthen give points lookup(input.milestones.points, input.milestones.days, member.n)\n";
+    let p = rrl::check_source(&format!("{HEAD}{body}")).0.unwrap();
+    let saved: serde_json::Map<String, Json> = serde_json::from_str(r#"{"milestones":[{"days":7,"points":20},{"days":10,"points":50}]}"#).unwrap();
+    let out = run(body, eval::settings_from_json(&p, &saved), said("hi"));
+    assert_eq!(out.effects, vec![Effect::GivePoints { member: "m1".into(), amount: 50.0, reason: None }], "OneMember stores n = 10");
+    let none: serde_json::Map<String, Json> = serde_json::from_str(r#"{"milestones":[{"days":7,"points":20}]}"#).unwrap();
+    assert!(run(body, eval::settings_from_json(&p, &none), said("hi")).effects.is_empty(), "no milestone at 10: no points");
+}
+
+#[test]
+fn update_only_in_button_rules() {
+    let (_, r) = rrl::check_source(&format!("{HEAD}rule \"r\"\nwhen message\nthen update \"x\"\n"));
+    assert!(r.errors().any(|d| d.message.contains("only works in button and select rules")));
+}
