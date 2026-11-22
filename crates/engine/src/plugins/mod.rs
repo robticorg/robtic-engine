@@ -1235,7 +1235,25 @@ pub async fn command_sync_loop(e: Arc<Engine>) {
                 Err(err) => tracing::warn!(guild, "syncing plugin commands failed: {err}"),
             }
             sync_rows(&e, guild).await;
+            seed_timers(&e, guild).await;
         }
+    }
+}
+
+/// Starts the timers a move from the bot's built-in code left for the engine (a streak's `lost` and `remind`).
+async fn seed_timers(e: &Arc<Engine>, guild: u64) {
+    if e.plugins.mode != Mode::On || !e.plugins.timers.available() {
+        return;
+    }
+    match e.plugins.data.take_timer_seeds(guild).await {
+        Ok(seeds) if !seeds.is_empty() => {
+            for (plugin, name, member, at) in &seeds {
+                e.plugins.timers.start(&Due::Timer { guild, plugin: plugin.clone(), member: *member, name: name.clone() }, *at).await;
+            }
+            tracing::info!(guild, timers = seeds.len(), "started the timers a move left");
+        }
+        Ok(_) => {}
+        Err(err) => tracing::warn!(guild, "reading timer seeds failed: {err}"),
     }
 }
 

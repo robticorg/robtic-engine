@@ -281,6 +281,32 @@ impl Data {
         Ok(())
     }
 
+    /// Timers a move from the bot's built-in code asks to start (`plugintimerseeds`), taken once:
+    /// (plugin, timer name, member, unix seconds).
+    pub async fn take_timer_seeds(&self, guild: u64) -> Result<Vec<(String, String, u64, f64)>> {
+        let col = self.col("plugintimerseeds");
+        let mut out = vec![];
+        let mut cur = col.find(doc! { "guildId": guild.to_string() }).await?;
+        let mut ids = vec![];
+        while let Some(d) = cur.try_next().await? {
+            let plugin = d.get_str("pluginId").unwrap_or_default().to_string();
+            for t in d.get_array("timers").map(|a| a.iter().filter_map(Bson::as_document).collect::<Vec<_>>()).unwrap_or_default() {
+                let member = t.get_str("member").ok().and_then(|m| m.parse::<u64>().ok());
+                let at = t.get("at").and_then(|b| json_of(b.clone()).as_f64());
+                if let (Ok(name), Some(member), Some(at)) = (t.get_str("name"), member, at) {
+                    out.push((plugin.clone(), name.to_string(), member, at));
+                }
+            }
+            if let Ok(id) = d.get_object_id("_id") {
+                ids.push(id);
+            }
+        }
+        if !ids.is_empty() {
+            col.delete_many(doc! { "_id": { "$in": ids } }).await?;
+        }
+        Ok(out)
+    }
+
     // ── what the System bot keeps ─────────────────────────────────────────────────────────────────
 
     /// `member.level`: the combined level (`activityxps`).
@@ -400,6 +426,10 @@ mod mongo_rows_tests {
         assert_eq!(r.get("number"), Some(&serde_json::json!(3)));
         assert_eq!(r.get("post"), Some(&serde_json::json!("10/20")));
         data.keep(1, "partners", "server", "", "last", "1/2").await.unwrap();
+        // Timer seeds are taken once.
+        db.collection::<Document>("plugintimerseeds").insert_one(doc! { "guildId": "1", "pluginId": "streaks", "timers": [{ "name": "lost", "member": "123", "at": 1_800_000_000_i64 }] }).await.unwrap();
+        assert_eq!(data.take_timer_seeds(1).await.unwrap(), vec![("streaks".to_string(), "lost".to_string(), 123, 1_800_000_000.0)]);
+        assert!(data.take_timer_seeds(1).await.unwrap().is_empty());
         assert_eq!(data.server_store(1, "partners").await.unwrap().get("last"), Some(&serde_json::json!("1/2")));
         db.drop().await.unwrap();
     }
