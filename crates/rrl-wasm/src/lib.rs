@@ -70,6 +70,14 @@ pub unsafe extern "C" fn rrl_check(ptr: *const u8, len: usize) -> *mut u8 {
 }
 
 /// # Safety
+/// As [`rrl_check`]. The JSON is `rrl::describe` (the settings page), or `null` when the plugin has errors.
+#[no_mangle]
+pub unsafe extern "C" fn rrl_describe(ptr: *const u8, len: usize) -> *mut u8 {
+    let bytes = std::slice::from_raw_parts(ptr, len);
+    out(rrl::describe_source(&String::from_utf8_lossy(bytes)).unwrap_or(serde_json::Value::Null).to_string())
+}
+
+/// # Safety
 /// As [`rrl_check`].
 #[no_mangle]
 pub unsafe extern "C" fn rrl_test(ptr: *const u8, len: usize) -> *mut u8 {
@@ -86,6 +94,16 @@ mod tests {
         let d = v["diagnostics"].as_array().unwrap().iter().find(|d| d["message"].as_str().unwrap().contains("needs a message")).expect("the react error");
         assert_eq!(d["severity"], "error");
         assert_eq!(d["line"], 5);
+    }
+
+    #[test]
+    fn describes_the_settings_page() {
+        let d = rrl::describe_source(include_str!("../../rrl/examples/boosts.rrl")).unwrap();
+        assert_eq!(d["inputs"][1]["name"], "message");
+        assert_eq!(d["inputs"][1]["default"], "Thanks for boosting, {member.mention}! 💜");
+        assert_eq!(d["inputs"][3]["type"], "image");
+        assert_eq!(d["inputs"][0]["required"], true);
+        assert!(rrl::describe_source("plugin").is_none());
     }
 
     #[test]

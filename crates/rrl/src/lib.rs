@@ -97,3 +97,66 @@ pub fn test_source(src: &str) -> (Report, Option<Vec<testing::TestResult>>) {
         _ => (report, None),
     }
 }
+
+/// What a settings page needs to draw a plugin: its name, bot, and each input (type, label in both languages, help
+/// text, default, required, table columns), as JSON. Defaults are plain values: durations in seconds, text with its
+/// `{values}` written back as the server would type them.
+pub fn describe(p: &ast::Plugin) -> serde_json::Value {
+    use ast::{Expr, ExprKind, TextPart};
+    use serde_json::json;
+    fn text(e: &Expr, ar: bool) -> String {
+        match &e.kind {
+            ExprKind::Text { parts } => parts
+                .iter()
+                .map(|p| match p {
+                    TextPart::Lit { v } => v.replace('{', "{{").replace('}', "}}"),
+                    TextPart::Expr { e } => format!("{{{}}}", testing::expr_text(e)),
+                })
+                .collect(),
+            ExprKind::Bilingual { en, ar: a } => text(if ar { a } else { en }, ar),
+            _ => String::new(),
+        }
+    }
+    let both = |e: &Expr| json!({ "en": text(e, false), "ar": text(e, true) });
+    let value = |e: &Expr| -> serde_json::Value {
+        match &e.kind {
+            ExprKind::Number { v } | ExprKind::Percent { v } | ExprKind::Duration { v } => json!(v),
+            ExprKind::Bool { v } => json!(v),
+            ExprKind::Color { v } => json!(v),
+            ExprKind::Emoji { v } => json!(v),
+            ExprKind::Text { .. } | ExprKind::Bilingual { .. } => json!(text(e, false)),
+            _ => serde_json::Value::Null,
+        }
+    };
+    let inputs: Vec<serde_json::Value> = p
+        .inputs
+        .iter()
+        .map(|i| {
+            json!({
+                "name": i.name,
+                "type": i.ty,
+                "label": both(&i.label),
+                "doc": i.doc,
+                "default": i.default.as_ref().map(value),
+                "required": i.required,
+                "columns": i.columns.iter().map(|c| json!({ "name": c.name, "type": c.ty, "label": both(&c.label) })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    json!({
+        "name": p.name,
+        "bot": p.bot,
+        "version": p.version,
+        "description": p.description.as_ref().map(both),
+        "inputs": inputs,
+        "commands": p.commands.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+    })
+}
+
+/// `describe` for source text, after checking it. `None` when it doesn't check clean.
+pub fn describe_source(src: &str) -> Option<serde_json::Value> {
+    match check_source(src) {
+        (Some(p), r) if r.ok() => Some(describe(&p)),
+        _ => None,
+    }
+}

@@ -820,8 +820,8 @@ impl<'a> Checker<'a> {
                 }
                 self.member_target(a, ctx);
             }
-            "give_points" | "give_rc" => {
-                self.perm(Perm::Points, "Give Points and RC");
+            "give_points" => {
+                self.perm(Perm::Points, "Give Points");
                 if let Some(v) = &a.value {
                     self.expect_ty(v, &Ty::Number, ctx, "The amount");
                 }

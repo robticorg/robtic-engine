@@ -27,7 +27,7 @@ fn streaks_is_clean() {
             "React to messages",
             "Send direct messages",
             "Give and take the roles you choose",
-            "Give Points and RC",
+            "Give Points",
         ]
     );
 }

@@ -60,13 +60,17 @@ impl Mode {
     }
 }
 
+static POINTS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Per-minute limits per plugin and server (robtic_rules.md §24).
 const LIMITS: [(&str, usize); 3] = [("send", 20), ("dm", 5), ("role", 30)];
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Seen {
     booster: bool,
     timed_out: bool,
+    /// The server whose tag they wear ("" none); `None` until Discord was asked.
+    tag: Option<String>,
 }
 
 pub struct Plugins {
@@ -79,11 +83,13 @@ pub struct Plugins {
     /// Last boost / timeout state per member, so member updates can tell `boost` and `was_timed_out`.
     seen: Mutex<HashMap<(u64, u64), Seen>>,
     used: Mutex<HashMap<String, Vec<f64>>>,
+    /// Who is in which voice channel since when, for `voice_leave`'s `minutes`.
+    voice: Mutex<HashMap<(u64, u64), (u64, f64)>>,
 }
 
 impl Plugins {
     pub fn new(mode: Mode, db: mongodb::Database, redis: Option<MultiplexedConnection>) -> Self {
-        Self { mode, data: data::Data::new(db), timers: Timers::new(redis.clone()), redis, app_id: OnceLock::new(), bot_id: OnceLock::new(), seen: Mutex::new(HashMap::new()), used: Mutex::new(HashMap::new()) }
+        Self { mode, data: data::Data::new(db), timers: Timers::new(redis.clone()), redis, app_id: OnceLock::new(), bot_id: OnceLock::new(), seen: Mutex::new(HashMap::new()), used: Mutex::new(HashMap::new()), voice: Mutex::new(HashMap::new()) }
     }
 
     fn within_limit(&self, guild: u64, plugin: &str, kind: &str) -> bool {
@@ -174,6 +180,8 @@ struct EngineWorld<'a> {
     stores: HashMap<String, BTreeMap<String, Json>>,
     server_store: BTreeMap<String, Json>,
     tops: HashMap<String, Vec<(String, f64)>>,
+    /// The event member's strikes by name (times), read before the run.
+    strikes: HashMap<String, Vec<f64>>,
 }
 
 fn id(s: &str) -> Option<u64> {
@@ -208,8 +216,8 @@ impl World for EngineWorld<'_> {
             Counter::MemberMessages { member, secs } => id(member).map(|m| self.counters.member_messages(self.guild, m, secs)).unwrap_or(0.0),
             Counter::ChannelMessages { channel, secs } => id(channel).map(|c| self.counters.channel_messages(c, secs)).unwrap_or(0.0),
             Counter::ServerJoins { secs } => self.counters.joins(self.guild, secs),
-            // Plugin strikes are counted with AutoMod's once plugins can read them before a run (not yet).
-            Counter::Strikes { .. } => 0.0,
+            // Read before the run for the event's member (the same strikes AutoMod keeps).
+            Counter::Strikes { name, secs, .. } => self.strikes.get(name).map(|v| v.iter().filter(|t| self.now - **t <= secs).count() as f64).unwrap_or(0.0),
         }
     }
 }
@@ -225,21 +233,52 @@ fn server_info(cache: &DefaultInMemoryCache, guild: u64, language: &str) -> Serv
     s
 }
 
-/// The stored numbers ranked by `top(…)` in the rules this event runs.
-fn top_keys(p: &Plugin, ev: &EventData) -> Vec<String> {
-    let mut keys = vec![];
-    for r in p.rules.iter().filter(|r| rule_matches(r, ev)) {
-        walk_stmts(&r.then, &mut |e| {
-            if let ExprKind::Top { field, .. } = &e.kind {
-                if let ExprKind::Field { name, .. } = &field.kind {
-                    if !keys.contains(name) {
-                        keys.push(name.clone());
+/// What the rules this event runs read that costs a lookup: `top(…)` rankings, `member.level`,
+/// `member.warnings` and `strikes("name", …)`.
+#[derive(Default, Debug, PartialEq)]
+struct Needs {
+    tops: Vec<String>,
+    level: bool,
+    warnings: bool,
+    strikes: Vec<String>,
+}
+
+fn needs(p: &Plugin, ev: &EventData) -> Needs {
+    let mut n = Needs::default();
+    let mut look = |e: &Expr| match &e.kind {
+        ExprKind::Top { field, .. } => {
+            if let ExprKind::Field { name, .. } = &field.kind {
+                if !n.tops.contains(name) {
+                    n.tops.push(name.clone());
+                }
+            }
+        }
+        ExprKind::Field { name, .. } if name == "level" => n.level = true,
+        ExprKind::Field { name, .. } if name == "warnings" => n.warnings = true,
+        ExprKind::Call { func, args } => {
+            if let (ExprKind::Field { name, .. }, Some(Expr { kind: ExprKind::Text { parts }, .. })) = (&func.kind, args.first()) {
+                if name == "strikes" {
+                    if let [TextPart::Lit { v }] = parts.as_slice() {
+                        if !n.strikes.contains(v) {
+                            n.strikes.push(v.clone());
+                        }
                     }
                 }
             }
-        });
+        }
+        _ => {}
+    };
+    for r in p.rules.iter().filter(|r| rule_matches(r, ev)) {
+        if let Some(c) = &r.conditions {
+            walk(c, &mut look);
+        }
+        walk_stmts(&r.then, &mut look);
     }
-    keys
+    // Checks are named conditions any rule may use.
+    for c in &p.checks {
+        walk(&c.expr, &mut look);
+    }
+    n
 }
 
 fn rule_matches(r: &rrl::ast::Rule, ev: &EventData) -> bool {
@@ -353,9 +392,24 @@ async fn run_one(e: &Arc<Engine>, guild: u64, gp: &GuildPlugins, inst: &Installe
     let ids: Vec<String> = members.keys().cloned().chain(ev.member.clone()).collect();
     let stores = p.data.member_stores(guild, &inst.plugin_id, &ids).await?;
     let server_store = p.data.server_store(guild, &inst.plugin_id).await?;
+    let need = needs(&inst.plugin, ev);
     let mut tops = HashMap::new();
     let mut members = members.clone();
-    for key in top_keys(&inst.plugin, ev) {
+    let mut strikes = HashMap::new();
+    if let Some(m) = ev.member.as_deref().and_then(id) {
+        if let Some(info) = members.get_mut(&m.to_string()) {
+            if need.level {
+                info.level = p.data.level(guild, m).await;
+            }
+            if need.warnings {
+                info.warnings = p.data.warnings(guild, m).await;
+            }
+        }
+        if !need.strikes.is_empty() {
+            strikes = e.counters.strikes(guild, m, &need.strikes).await;
+        }
+    }
+    for key in need.tops {
         let rows = p.data.top(guild, &inst.plugin_id, &key, 25).await?;
         for (m, _) in &rows {
             // A name for the line without asking Discord 25 times: a mention shows as their name.
@@ -363,7 +417,7 @@ async fn run_one(e: &Arc<Engine>, guild: u64, gp: &GuildPlugins, inst: &Installe
         }
         tops.insert(key, rows);
     }
-    let world = EngineWorld { now: now(), guild, server: server_info(&e.cache, guild, &gp.language), members: &members, cache: &e.cache, counters: &e.counters, stores, server_store, tops };
+    let world = EngineWorld { now: now(), guild, server: server_info(&e.cache, guild, &gp.language), members: &members, cache: &e.cache, counters: &e.counters, stores, server_store, tops, strikes };
     let out = eval::run(&inst.plugin, &inst.settings, &world, ev);
     let entry = json!({
         "at": now(),
@@ -474,10 +528,11 @@ async fn perform(e: &Arc<Engine>, guild: u64, plugin: &str, origin: &Origin, res
             limited("role")?;
             http.remove_guild_member_role(Id::new(guild), Id::new(u), Id::new(r)).await?;
         }
-        Effect::GivePoints { member, amount, reason } | Effect::GiveRc { member, amount, reason } => {
+        Effect::GivePoints { member, amount, reason } => {
             // The System bot gives them (its daily caps apply) when it drains this queue.
-            let kind = if matches!(fx, Effect::GivePoints { .. }) { "points" } else { "rc" };
-            let record = json!({ "guildId": guild.to_string(), "userId": member, "kind": kind, "amount": amount, "reason": reason, "pluginId": plugin, "at": now() });
+            // A unique id: the bot pays each record once even if it's read twice.
+            let rid = format!("{guild}:{plugin}:{member}:{}:{}", (now() * 1e6) as u64, POINTS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+            let record = json!({ "id": rid, "guildId": guild.to_string(), "userId": member, "amount": amount, "reason": reason, "pluginId": plugin, "at": now() });
             if let Some(mut r) = p.redis.clone() {
                 r.lpush::<_, _, ()>("robtic:plugins:points", record.to_string()).await?;
             }
@@ -579,10 +634,51 @@ pub async fn on_message(e: &Arc<Engine>, m: &Message, edit: bool) {
     dispatch(e, guild, ev, one(info), Origin::Message { channel: m.channel_id.get(), message: m.id.get() }, None).await;
 }
 
+/// Whether a plugin reads server tags: `tag_change` rules or `member.tag` / `member.tag_before` anywhere.
+pub fn reads_tags(p: &Plugin) -> bool {
+    let mut yes = p.rules.iter().any(|r| r.when.kind == "tag_change");
+    let mut look = |e: &Expr| {
+        if matches!(&e.kind, ExprKind::Field { name, .. } if name == "tag" || name == "tag_before") {
+            yes = true;
+        }
+    };
+    for r in &p.rules {
+        if let Some(c) = &r.conditions {
+            walk(c, &mut look);
+        }
+        walk_stmts(&r.then, &mut look);
+    }
+    for c in &p.checks {
+        walk(&c.expr, &mut look);
+    }
+    yes
+}
+
+/// The server whose tag a user wears, from Discord's API (`user.primary_guild`): its id, or "" for none. twilight
+/// 0.16 doesn't read this field, so the member is fetched as plain JSON.
+async fn fetch_tag(e: &Engine, guild: u64, user: u64) -> Option<String> {
+    let req = twilight_http::request::Request::builder(&twilight_http::routing::Route::GetMember { guild_id: guild, user_id: user }).build().ok()?;
+    let m: Json = e.http.request::<Json>(req).await.ok()?.model().await.ok()?;
+    let pg = &m["user"]["primary_guild"];
+    Some(match (pg["identity_enabled"].as_bool(), pg["identity_guild_id"].as_str()) {
+        (Some(true), Some(id)) => id.to_string(),
+        _ => String::new(),
+    })
+}
+
+async fn wants_tags(e: &Engine, guild: u64) -> bool {
+    e.plugins.mode != Mode::Off && e.plugins.data.guild(guild).await.is_ok_and(|g| g.list.iter().any(|i| i.reads_tags))
+}
+
 pub async fn on_member_add(e: &Arc<Engine>, m: &MemberAdd) {
     let guild = m.guild_id.get();
-    let info = member_info(&e.cache, guild, Raw { user: &m.user, nick: m.nick.as_deref(), roles: &m.roles, joined: m.joined_at, premium: m.premium_since, timeout: m.communication_disabled_until, perms: None });
-    e.plugins.seen.lock().unwrap().insert((guild, m.user.id.get()), Seen { booster: info.is_booster, timed_out: info.timed_out });
+    let mut info = member_info(&e.cache, guild, Raw { user: &m.user, nick: m.nick.as_deref(), roles: &m.roles, joined: m.joined_at, premium: m.premium_since, timeout: m.communication_disabled_until, perms: None });
+    let tag = if wants_tags(e, guild).await { fetch_tag(e, guild, m.user.id.get()).await } else { None };
+    if let Some(t) = &tag {
+        info.tag = t.clone();
+        info.tag_before = t.clone();
+    }
+    e.plugins.seen.lock().unwrap().insert((guild, m.user.id.get()), Seen { booster: info.is_booster, timed_out: info.timed_out, tag });
     let ev = EventData { kind: "member_join".into(), member: Some(info.id.clone()), ..Default::default() };
     dispatch(e, guild, ev, one(info), Origin::None, None).await;
 }
@@ -599,18 +695,34 @@ pub async fn on_member_remove(e: &Arc<Engine>, m: &MemberRemove) {
 pub async fn on_member_update(e: &Arc<Engine>, m: &MemberUpdate) {
     let guild = m.guild_id.get();
     let mut info = member_info(&e.cache, guild, Raw { user: &m.user, nick: m.nick.as_deref(), roles: &m.roles, joined: m.joined_at, premium: m.premium_since, timeout: m.communication_disabled_until, perms: None });
+    // Discord sends a member update when someone puts a server tag on or takes it off; ask which tag, only on
+    // servers where a plugin cares.
+    let tag = if wants_tags(e, guild).await { fetch_tag(e, guild, m.user.id.get()).await } else { None };
     let before = {
         let mut seen = e.plugins.seen.lock().unwrap();
         if seen.len() > 300_000 {
             seen.clear();
         }
-        seen.insert((guild, m.user.id.get()), Seen { booster: info.is_booster, timed_out: info.timed_out })
+        let prev = seen.get(&(guild, m.user.id.get())).cloned();
+        let keep_tag = tag.clone().or_else(|| prev.as_ref().and_then(|p| p.tag.clone()));
+        seen.insert((guild, m.user.id.get()), Seen { booster: info.is_booster, timed_out: info.timed_out, tag: keep_tag });
+        prev
     };
-    // Not seen before: assume nothing changed rather than guess a timeout or a boost.
-    info.was_timed_out = before.map(|b| b.timed_out).unwrap_or(info.timed_out);
+    // Not seen before: assume nothing changed rather than guess a timeout, a boost or a new tag.
+    info.was_timed_out = before.as_ref().map(|b| b.timed_out).unwrap_or(info.timed_out);
+    let tag_before = before.as_ref().and_then(|b| b.tag.clone());
+    if let Some(t) = &tag {
+        info.tag = t.clone();
+        info.tag_before = tag_before.clone().unwrap_or_else(|| t.clone());
+    }
     let id = info.id.clone();
     let members = one(info.clone());
     dispatch(e, guild, EventData { kind: "member_update".into(), member: Some(id.clone()), ..Default::default() }, members.clone(), Origin::None, None).await;
+    if let (Some(now_tag), Some(was)) = (&tag, &tag_before) {
+        if now_tag != was {
+            dispatch(e, guild, EventData { kind: "tag_change".into(), member: Some(id.clone()), ..Default::default() }, members.clone(), Origin::None, None).await;
+        }
+    }
     if let Some(b) = before {
         if !b.booster && info.is_booster {
             dispatch(e, guild, EventData { kind: "boost".into(), member: Some(id), ..Default::default() }, members, Origin::None, None).await;
@@ -645,6 +757,87 @@ pub async fn on_reaction(e: &Arc<Engine>, r: &GatewayReaction, add: bool) {
         ..Default::default()
     };
     dispatch(e, guild, ev, one(info), Origin::Message { channel: r.channel_id.get(), message: r.message_id.get() }, None).await;
+}
+
+/// Joining, leaving or moving between voice channels (a move is a leave, then a join). Muting and the like are
+/// ignored. A leave right after a restart has no join to measure from and is skipped.
+pub async fn on_voice(e: &Arc<Engine>, v: &twilight_model::voice::VoiceState) {
+    let Some(guild) = v.guild_id.map(|g| g.get()) else { return };
+    let user = v.user_id.get();
+    if is_self(e, user) {
+        return;
+    }
+    let now_ch = v.channel_id.map(|c| c.get());
+    let t = now();
+    let prev = {
+        let mut map = e.plugins.voice.lock().unwrap();
+        let prev = map.get(&(guild, user)).copied();
+        if prev.map(|p| p.0) == now_ch {
+            return;
+        }
+        match now_ch {
+            Some(c) => {
+                map.insert((guild, user), (c, t));
+            }
+            None => {
+                map.remove(&(guild, user));
+            }
+        }
+        prev
+    };
+    let info = match &v.member {
+        Some(m) => member_info(&e.cache, guild, Raw { user: &m.user, nick: m.nick.as_deref(), roles: &m.roles, joined: m.joined_at, premium: m.premium_since, timeout: m.communication_disabled_until, perms: None }),
+        None => match fetch_member(e, guild, user).await {
+            Some(i) => i,
+            None => return,
+        },
+    };
+    if let Some((left, since)) = prev {
+        let ev = EventData { kind: "voice_leave".into(), member: Some(info.id.clone()), channel: Some(left.to_string()), minutes: Some(((t - since) / 60.0).floor()), ..Default::default() };
+        dispatch(e, guild, ev, one(info.clone()), Origin::None, None).await;
+    }
+    if let Some(c) = now_ch {
+        let ev = EventData { kind: "voice_join".into(), member: Some(info.id.clone()), channel: Some(c.to_string()), ..Default::default() };
+        dispatch(e, guild, ev, one(info), Origin::None, None).await;
+    }
+}
+
+/// Which run of `schedule every <every> [at "HH:MM"]` the clock is in (UTC). Runs start at the `at` time.
+pub fn schedule_slot(now: f64, every: f64, at: Option<&str>) -> i64 {
+    let anchor = at
+        .and_then(|a| a.split_once(':'))
+        .and_then(|(h, m)| Some(h.parse::<f64>().ok()? * 3600.0 + m.parse::<f64>().ok()? * 60.0))
+        .unwrap_or(0.0);
+    ((now - anchor) / every.max(600.0)).floor() as i64
+}
+
+/// Runs `schedule` rules on the clock. The first look at a plugin only notes the time, so installing one never
+/// fires it straight away; after that, each new slot fires once.
+pub async fn schedule_loop(e: Arc<Engine>) {
+    let Some(redis) = e.plugins.redis.clone() else { return };
+    if e.plugins.mode == Mode::Off {
+        return;
+    }
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+    loop {
+        tick.tick().await;
+        let Ok(guilds) = e.plugins.data.installed_guilds().await else { continue };
+        for guild in guilds.into_keys() {
+            let Ok(gp) = e.plugins.data.guild(guild).await else { continue };
+            for inst in &gp.list {
+                let Some(rule) = inst.plugin.rules.iter().find(|r| r.when.kind == "schedule") else { continue };
+                let slot = schedule_slot(now(), rule.when.every.unwrap_or(86_400.0), rule.when.at.as_deref());
+                let key = format!("robtic:plugins:schedule:{guild}:{}", inst.plugin_id);
+                let mut r = redis.clone();
+                let last: Option<i64> = r.get(&key).await.unwrap_or(None);
+                let _: Result<(), _> = r.set_ex(&key, slot, 40 * 86_400).await;
+                if last.is_some_and(|l| l < slot) {
+                    let ev = EventData { kind: "schedule".into(), ..Default::default() };
+                    dispatch(&e, guild, ev, HashMap::new(), Origin::None, Some(inst.plugin_id.clone())).await;
+                }
+            }
+        }
+    }
 }
 
 /// "10m", "2h", "1d", "1w", "30s" (or a number of minutes).
@@ -927,6 +1120,25 @@ mod tests {
         assert_eq!(parse_duration("soon"), None);
         assert_eq!(plugin_custom_id("rrl:streaks:b:yes"), Some(("streaks", "b", "yes")));
         assert_eq!(plugin_custom_id("ticket:open"), None);
+    }
+
+    #[test]
+    fn schedules_start_at_their_time() {
+        let day = 86_400.0;
+        // Daily at 06:00: 05:59 and 06:01 on the same day are different runs.
+        let d = 20_000.0 * day;
+        assert_eq!(schedule_slot(d + 6.0 * 3600.0 + 60.0, day, Some("06:00")), schedule_slot(d + 6.0 * 3600.0 - 60.0, day, Some("06:00")) + 1);
+        assert_eq!(schedule_slot(d + 3600.0, 3600.0, None) - schedule_slot(d, 3600.0, None), 1);
+    }
+
+    #[test]
+    fn only_what_the_rules_read_is_looked_up() {
+        let src = "plugin \"T\" for system\nversion 1\nstore member.n: number = 0\ncheck bad = member.strikes(\"spam\", 1h) > 2\nrule \"a\"\nwhen message\nif member.level > 3 and bad\nthen reply top(member.n, 5) as \"{rank}\"\nrule \"b\"\nwhen boost\nif member.warnings > 0\nthen log \"x\"\n";
+        let (p, r) = rrl::check_source(src);
+        assert!(r.ok(), "{:?}", r.diagnostics);
+        let p = p.unwrap();
+        let n = needs(&p, &EventData { kind: "message".into(), ..Default::default() });
+        assert_eq!(n, Needs { tops: vec!["n".into()], level: true, warnings: false, strikes: vec!["spam".into()] });
     }
 
     #[test]

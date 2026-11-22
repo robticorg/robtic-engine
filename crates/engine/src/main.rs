@@ -40,7 +40,11 @@ const EVENTS: EventTypeFlags = EventTypeFlags::READY
     .union(EventTypeFlags::MEMBER_UPDATE);
 
 /// Also needed once plugins run.
-const PLUGIN_EVENTS: EventTypeFlags = EventTypeFlags::MEMBER_REMOVE.union(EventTypeFlags::INTERACTION_CREATE).union(EventTypeFlags::REACTION_ADD).union(EventTypeFlags::REACTION_REMOVE);
+const PLUGIN_EVENTS: EventTypeFlags = EventTypeFlags::MEMBER_REMOVE
+    .union(EventTypeFlags::INTERACTION_CREATE)
+    .union(EventTypeFlags::REACTION_ADD)
+    .union(EventTypeFlags::REACTION_REMOVE)
+    .union(EventTypeFlags::VOICE_STATE_UPDATE);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -98,6 +102,7 @@ async fn main() -> Result<()> {
         }
         tokio::spawn(plugins::timer_loop(engine.clone()));
         tokio::spawn(plugins::command_sync_loop(engine.clone()));
+        tokio::spawn(plugins::schedule_loop(engine.clone()));
     }
 
     // Discord's own AutoMod rules (spam, mention spam, word presets) for the templates that ask for them.
@@ -117,7 +122,7 @@ async fn main() -> Result<()> {
     let mut intents = Intents::GUILDS | Intents::GUILD_MESSAGES | Intents::MESSAGE_CONTENT | Intents::GUILD_MEMBERS;
     let events = if plugin_mode == plugins::Mode::Off { EVENTS } else { EVENTS.union(PLUGIN_EVENTS) };
     if plugin_mode != plugins::Mode::Off {
-        intents |= Intents::GUILD_MESSAGE_REACTIONS;
+        intents |= Intents::GUILD_MESSAGE_REACTIONS | Intents::GUILD_VOICE_STATES;
     }
     let shards: Vec<Shard> = create_recommended(&http, GatewayConfig::new(cfg.discord_token.clone(), intents), |_, b| b.build()).await?.collect();
     let mut tasks = Vec::new();
@@ -202,6 +207,10 @@ async fn run_shard(mut shard: Shard, engine: Arc<process::Engine>, cache: Arc<De
             Event::ReactionAdd(r) if plugins_on => {
                 let engine = engine.clone();
                 tokio::spawn(async move { plugins::on_reaction(&engine, &r.0, true).await });
+            }
+            Event::VoiceStateUpdate(v) if plugins_on => {
+                let engine = engine.clone();
+                tokio::spawn(async move { plugins::on_voice(&engine, &v.0).await });
             }
             Event::ReactionRemove(r) if plugins_on => {
                 let engine = engine.clone();

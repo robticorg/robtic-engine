@@ -28,6 +28,8 @@ pub struct Installed {
     pub version: u32,
     pub plugin: Arc<Plugin>,
     pub settings: Settings,
+    /// It reads server tags (the engine then asks Discord on member updates).
+    pub reads_tags: bool,
 }
 
 pub struct GuildPlugins {
@@ -109,7 +111,8 @@ impl Data {
                 tracing::info!(guild, plugin = %plugin_id, "plugin waits for settings: {}", missing.join(", "));
                 continue;
             }
-            list.push(Arc::new(Installed { plugin_id, version, plugin, settings }));
+            let reads_tags = super::reads_tags(&plugin);
+            list.push(Arc::new(Installed { plugin_id, version, plugin, settings, reads_tags }));
         }
         Ok(GuildPlugins { language, list })
     }
@@ -234,6 +237,19 @@ impl Data {
             }
         }
         Ok(())
+    }
+
+    // ── what the System bot keeps ─────────────────────────────────────────────────────────────────
+
+    /// `member.level`: the combined level (`activityxps`).
+    pub async fn level(&self, guild: u64, user: u64) -> f64 {
+        let d = self.col("activityxps").find_one(doc! { "guildId": guild.to_string(), "discordId": user.to_string() }).projection(doc! { "level": 1 }).await.ok().flatten();
+        d.and_then(|d| d.get("level").map(|b| json_of(b.clone()))).and_then(|j| j.as_f64()).unwrap_or(0.0)
+    }
+
+    /// `member.warnings`: active warns (`punishments`).
+    pub async fn warnings(&self, guild: u64, user: u64) -> f64 {
+        self.col("punishments").count_documents(doc! { "guildId": guild.to_string(), "userId": user.to_string(), "type": "warn", "active": true }).await.map(|n| n as f64).unwrap_or(0.0)
     }
 
     // ── commands the engine registered ────────────────────────────────────────────────────────────

@@ -168,7 +168,7 @@ impl Stmt {
 /// | react | value (emoji) |
 /// | give_role / take_role | value (role), duration (`for`), target (`to` / `from`) |
 /// | tier_roles | value (table), extra (`at`), target (`to`) |
-/// | give_points / give_rc | value (amount), extra (reason), target (`to`) |
+/// | give_points | value (amount), extra (reason), target (`to`) |
 /// | start_timer / stop_timer | name, duration (`after`), target (`for`) |
 /// | show_form | name |
 /// | delete | — |

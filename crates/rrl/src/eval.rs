@@ -317,7 +317,6 @@ pub enum Effect {
     GiveRole { member: Id, role: Id, for_secs: Option<f64> },
     TakeRole { member: Id, role: Id },
     GivePoints { member: Id, amount: f64, reason: Option<String> },
-    GiveRc { member: Id, amount: f64, reason: Option<String> },
     StartTimer { name: String, member: Id, after: f64 },
     StopTimer { name: String, member: Id },
     ShowForm { id: String, title: String, fields: Vec<OutField> },
@@ -341,7 +340,7 @@ impl Effect {
             Effect::Dm { .. } => "dm",
             Effect::React { .. } => "reaction",
             Effect::GiveRole { .. } | Effect::TakeRole { .. } => "role",
-            Effect::GivePoints { .. } | Effect::GiveRc { .. } => "points",
+            Effect::GivePoints { .. } => "points",
             Effect::StartTimer { .. } | Effect::StopTimer { .. } => "timer",
             Effect::ShowForm { .. } => "form",
             _ => "moderation",
@@ -707,7 +706,7 @@ impl<'a> Run<'a> {
                 }
             }
             "tier_roles" => self.tier_roles(a, ctx)?,
-            "give_points" | "give_rc" => {
+            "give_points" => {
                 let amount = match &a.value {
                     Some(e) => self.expr(e, ctx)?.num().unwrap_or(0.0),
                     None => 0.0,
@@ -715,7 +714,7 @@ impl<'a> Run<'a> {
                 let reason = self.opt_text(&a.extra, ctx)?;
                 if let (Some(member), true) = (self.target_member(a, ctx)?, amount > 0.0) {
                     let amount = amount.round();
-                    push(self, if a.kind == "give_points" { Effect::GivePoints { member, amount, reason } } else { Effect::GiveRc { member, amount, reason } });
+                    push(self, Effect::GivePoints { member, amount, reason });
                 }
             }
             "start_timer" => {

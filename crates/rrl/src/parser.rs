@@ -623,11 +623,11 @@ impl Parser {
                     ("give", "role") => "give_role",
                     ("take", "role") => "take_role",
                     ("give", "points") => "give_points",
-                    ("give", "rc") => "give_rc",
+                    ("give", "rc") => return Err(Diagnostic::error(span.line, span.col, "RC is gone. Give `points` instead: `give points 5`.")),
                     ("tier", "roles") => "tier_roles",
                     ("tier", _) => return Err(Diagnostic::error(span.line, span.col, "Write `tier roles <table> at <number>`.")),
                     ("take", _) => return Err(Diagnostic::error(span.line, span.col, "Only roles can be taken: `take role input.role`.")),
-                    _ => return Err(Diagnostic::error(span.line, span.col, "You can give a `role`, `points` or `rc`.")),
+                    _ => return Err(Diagnostic::error(span.line, span.col, "You can give a `role` or `points`.")),
                 }
                 .into();
                 a.value = Some(self.expr()?);
