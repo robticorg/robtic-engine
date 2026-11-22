@@ -4,12 +4,15 @@
 //! source ──► lexer ──► parser ──► AST ──► checker ──► Report (errors, warnings, permissions)
 //! ```
 //!
-//! The evaluator and test runner come next; they run the same AST the checker approved.
+//! The evaluator (`eval`) runs the tree the checker approved, one event at a time; the test runner (`testing`)
+//! runs a plugin's tests with it against a pretend server.
 
 pub mod ast;
 pub mod check;
+pub mod eval;
 pub mod lexer;
 pub mod parser;
+pub mod testing;
 
 use serde::Serialize;
 
@@ -81,4 +84,16 @@ pub fn check_source(src: &str) -> (Option<ast::Plugin>, Report) {
     }
     let report = check::check(&plugin);
     (Some(plugin), report)
+}
+
+/// Checks a plugin and, when it has no errors, runs its tests. `None`: it didn't check, so nothing ran.
+pub fn test_source(src: &str) -> (Report, Option<Vec<testing::TestResult>>) {
+    let (plugin, report) = check_source(src);
+    match plugin {
+        Some(p) if report.ok() => {
+            let results = testing::run_tests(&p);
+            (report, Some(results))
+        }
+        _ => (report, None),
+    }
 }

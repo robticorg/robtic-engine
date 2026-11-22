@@ -2,11 +2,12 @@
 //!
 //!   rrl check <file.rrl>...     errors and warnings (exit 1 if any error)
 //!   rrl permissions <file.rrl>  what the plugin asks to do
+//!   rrl test <file.rrl>...      run the plugin's tests (exit 1 if any fails)
 //!   rrl ast <file.rrl>          the parsed tree as JSON
 
 use std::process::ExitCode;
 
-const USAGE: &str = "Usage:\n  rrl check <file.rrl>...\n  rrl permissions <file.rrl>\n  rrl ast <file.rrl>";
+const USAGE: &str = "Usage:\n  rrl check <file.rrl>...\n  rrl permissions <file.rrl>\n  rrl test <file.rrl>...\n  rrl ast <file.rrl>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -51,6 +52,25 @@ fn main() -> ExitCode {
                 for p in &report.permissions {
                     println!("  - {p}");
                 }
+            }
+            "test" => {
+                let (report, results) = rrl::test_source(&src);
+                let Some(results) = results else {
+                    for d in report.errors() {
+                        println!("{file}:{d}");
+                    }
+                    failed = true;
+                    continue;
+                };
+                let passed = results.iter().filter(|t| t.passed).count();
+                for t in &results {
+                    println!("{} {}", if t.passed { "  ok  " } else { "  FAIL" }, t.name);
+                    for f in &t.failures {
+                        println!("        {file}:{}:{}  {}", f.line, f.col, f.message);
+                    }
+                }
+                println!("{file}: {passed} of {} tests passed", results.len());
+                failed |= passed != results.len();
             }
             "ast" => match plugin {
                 Some(p) => println!("{}", serde_json::to_string_pretty(&p).expect("the tree serialises")),

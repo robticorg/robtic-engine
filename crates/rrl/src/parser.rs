@@ -716,9 +716,9 @@ impl Parser {
     }
 
     fn message(&mut self) -> R<Message> {
-        if self.is_name("embed") {
-            self.bump();
-            self.expect_sym("{", "after `embed`")?;
+        if self.is_name("embed") || self.is_name("components") {
+            let kind = self.ident("")?;
+            self.expect_sym("{", &format!("after `{kind}`"))?;
             let mut fields = vec![];
             while !self.is_sym("}") {
                 let span = self.span();
@@ -728,8 +728,8 @@ impl Parser {
                 self.eat_sym(",");
                 fields.push(EmbedField { name, value, span });
             }
-            self.expect_sym("}", "to end the embed")?;
-            Ok(Message::Embed { fields })
+            self.expect_sym("}", &format!("to end the {kind}"))?;
+            Ok(if kind == "embed" { Message::Embed { fields } } else { Message::Components { fields } })
         } else {
             Ok(Message::Text { text: self.expr()? })
         }

@@ -202,6 +202,8 @@ impl Action {
 pub enum Message {
     Text { text: Expr },
     Embed { fields: Vec<EmbedField> },
+    /// `components { … }`: the same fields, sent as a Discord Components message (a container).
+    Components { fields: Vec<EmbedField> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -18,6 +18,8 @@ pub enum Ty {
     Bool,
     Color,
     Emoji,
+    /// An uploaded picture (its URL).
+    Image,
     Role,
     Channel,
     Member,
@@ -59,6 +61,7 @@ impl Ty {
             Ty::Bool => "yes/no".into(),
             Ty::Color => "a colour".into(),
             Ty::Emoji => "an emoji".into(),
+            Ty::Image => "an image".into(),
             Ty::Role => "a role".into(),
             Ty::Channel => "a channel".into(),
             Ty::Member => "a member".into(),
@@ -84,6 +87,7 @@ fn input_ty(i: &Input) -> Option<Ty> {
         "bool" => Ty::Bool,
         "color" => Ty::Color,
         "emoji" => Ty::Emoji,
+        "image" => Ty::Image,
         "role" => Ty::Role,
         "roles" => Ty::list(Ty::Role),
         "channel" => Ty::Channel,
@@ -360,7 +364,7 @@ impl<'a> Checker<'a> {
             dup(self, "input", &i.name, i.span);
             self.inputs.insert(&i.name, i);
             let Some(ty) = input_ty(i) else {
-                self.error(i.span, format!("`{}` isn't an input type. Use text, number, percent, duration, bool, color, emoji, role, roles, channel, channels, words or table.", i.ty));
+                self.error(i.span, format!("`{}` isn't an input type. Use text, number, percent, duration, bool, color, emoji, image, role, roles, channel, channels, words or table.", i.ty));
                 continue;
             };
             if i.ty == "table" {
@@ -388,6 +392,8 @@ impl<'a> Checker<'a> {
                 let got = self.ty(d, &mut ctx);
                 if matches!(i.ty.as_str(), "role" | "roles" | "channel" | "channels") {
                     self.error(d.span, "Roles and channels can't have a default; the server picks them.");
+                } else if i.ty == "image" {
+                    self.error(d.span, "An image can't have a default; the server uploads it.");
                 } else if !got.fits(&ty) {
                     self.error(d.span, format!("The default for `{}` should be {}, not {}.", i.name, ty.describe(), got.describe()));
                 }
@@ -888,21 +894,25 @@ impl<'a> Checker<'a> {
     fn message(&mut self, m: &'a Message, ctx: &mut Ctx) {
         match m {
             Message::Text { text } => self.expect_ty(text, &Ty::Text, ctx, "The message"),
-            Message::Embed { fields } => {
+            Message::Embed { fields } | Message::Components { fields } => {
+                let what = if matches!(m, Message::Embed { .. }) { "embed" } else { "components message" };
                 let mut seen = HashSet::new();
                 for f in fields {
                     if !seen.insert(f.name.as_str()) {
-                        self.error(f.span, format!("`{}` is written twice in this embed.", f.name));
+                        self.error(f.span, format!("`{}` is written twice in this {what}.", f.name));
                     }
-                    let want = match f.name.as_str() {
-                        "title" | "text" | "footer" | "image" | "thumbnail" => Ty::Text,
-                        "color" => Ty::Color,
-                        other => {
-                            self.error(f.span, format!("`{other}` isn't an embed field. Use title, text, footer, color, image or thumbnail."));
-                            continue;
+                    match f.name.as_str() {
+                        "title" | "text" | "footer" => self.expect_ty(&f.value, &Ty::Text, ctx, &format!("The {what}'s `{}`", f.name)),
+                        "color" => self.expect_ty(&f.value, &Ty::Color, ctx, &format!("The {what}'s `color`")),
+                        // A picture: an `image` input, or a link in text.
+                        "image" | "thumbnail" => {
+                            let t = self.ty(&f.value, ctx);
+                            if !t.fits(&Ty::Image) && !t.fits(&Ty::Text) {
+                                self.error(f.value.span, format!("The {what}'s `{}` should be an image or a link, not {}.", f.name, t.describe()));
+                            }
                         }
-                    };
-                    self.expect_ty(&f.value, &want, ctx, &format!("The embed's `{}`", f.name));
+                        other => self.error(f.span, format!("`{other}` isn't a field here. Use title, text, footer, color, image or thumbnail.")),
+                    }
                 }
             }
         }
