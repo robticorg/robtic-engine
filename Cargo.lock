@@ -1846,6 +1846,7 @@ dependencies = [
  "redis",
  "regex",
  "robtic-automod",
+ "robtic-rrl",
  "robtic-rules",
  "serde",
  "serde_json",
