@@ -1,34 +1,74 @@
-# Boosts: the official Robtic plugin, in Robtic Rules 2.
+# Boosts: the official Robtic plugin, in Robtic Rules 2 (Documents/robtic_rules.md).
+# Thanks the members who boost the server. Boosts often come several at once, so the plugin waits until no new boost
+# has come for a while, then thanks everyone in that batch together, each mentioned once.
+
 plugin "Boosts" for system
 version 1
 icon "rocket"
-description en "Thanks members who boost the server and gives them a role." ar "يشكر الأعضاء الذين يعززون الخادم ويمنحهم رتبة."
+description en "Thanks members who boost the server, together once the boosts stop coming, and can give them a role." ar "يشكر الأعضاء الذين يعززون الخادم معًا بعد توقف التعزيزات، ويمكنه منحهم رتبة."
 
 input channel: channel "Thank-you channel" required
-input message: text = "Thanks for boosting, {member.mention}! 💜" "Message"
-input role: role "Extra role for boosters"
+## {server.boosters} is everyone in the batch, {server.batch} how many, {server.name} the server.
+input message: text = "{server.boosters} thank you for boosting {server.name}! 💜" "Message"
 input picture: image "Picture"
+input color: color = #f47fff "Colour"
+## The thank-you goes out once no new boost has come for this long.
+input wait: duration = 30m "Wait for more boosts"
+input role: role "Extra role for boosters"
 
+store server.boosters: text
+store server.batch: number = 0
 store server.total_boosts: number = 0
 
-rule "Thank boosters"
+rule "A boost"
 when boost
 then
   set server.total_boosts = server.total_boosts + 1
-  send embed {
+  if not (server.boosters contains member.mention)
+    set server.boosters = if server.batch = 0 then member.mention else server.boosters + ", " + member.mention
+    set server.batch = server.batch + 1
+  # Each boost pushes the thank-you back, so a burst of boosts is thanked once.
+  start timer "thank" after input.wait for server
+  give role input.role
+
+rule "Thank the batch"
+when timer "thank"
+if server.batch > 0
+then
+  send components {
     text: input.message
     image: input.picture
-    color: #f47fff
-    footer: en "Boost #{server.total_boosts}" ar "التعزيز رقم {server.total_boosts}"
+    color: input.color
   } to input.channel
-  give role input.role
+  clear server.boosters
+  set server.batch = 0
 
 rule "Take the role back"
 when boost_end
 then take role input.role
 
-test "a boost is thanked"
+test "boosts are thanked together once they stop"
   given input.channel = channel "boosts"
-  when boost
-  expect server.total_boosts = 1
-  expect send contains "Thanks"
+  let sara = member "Sara"
+  let omar = member "Omar"
+  when boost by sara
+  wait 10m
+  when boost by omar
+  when boost by sara
+  wait 20m
+  expect nothing
+  wait 15m
+  expect send contains "<@member:Sara>, <@member:Omar> thank you for boosting"
+  expect server.batch = 0
+  expect server.total_boosts = 3
+
+test "the next batch starts fresh"
+  given input.channel = channel "boosts"
+  let sara = member "Sara"
+  let omar = member "Omar"
+  when boost by sara
+  wait 1h
+  when boost by omar
+  wait 1h
+  expect send contains "<@member:Omar> thank you"
+  expect not (server.boosters contains "Sara")

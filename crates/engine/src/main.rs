@@ -103,6 +103,7 @@ async fn main() -> Result<()> {
         tokio::spawn(plugins::timer_loop(engine.clone()));
         tokio::spawn(plugins::command_sync_loop(engine.clone()));
         tokio::spawn(plugins::schedule_loop(engine.clone()));
+        tokio::spawn(plugins::tag_sweep(engine.clone()));
     }
 
     // Discord's own AutoMod rules (spam, mention spam, word presets) for the templates that ask for them.

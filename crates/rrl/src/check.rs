@@ -854,7 +854,11 @@ impl<'a> Checker<'a> {
                         self.max_30d(d);
                     }
                 }
-                self.member_target(a, ctx);
+                // `… for server`: one timer for the whole server (its rule has no member).
+                let for_server = a.target.as_ref().is_some_and(|t| matches!(&t.kind, ExprKind::Name { name } if name == "server"));
+                if !for_server {
+                    self.member_target(a, ctx);
+                }
             }
             "show_form" => {
                 let id = a.name.clone().unwrap_or_default();
@@ -1272,6 +1276,7 @@ impl<'a> Checker<'a> {
                     Ty::Bool
                 }
                 "is_bot" | "is_admin" | "is_booster" | "timed_out" => Ty::Bool,
+                "avatar" => Ty::Text,
                 "account_age" | "joined" => Ty::Duration,
                 "roles" => Ty::list(Ty::Role),
                 "level" | "warnings" => Ty::Number,
@@ -1657,7 +1662,7 @@ impl Plugin {
 }
 
 const BUILTIN_MEMBER: &[&str] = &[
-    "id", "name", "mention", "tag", "tag_before", "was_timed_out", "is_bot", "is_admin", "is_booster", "timed_out", "account_age", "joined", "roles", "level", "warnings", "has_role", "messages", "strikes",
+    "id", "name", "mention", "avatar", "tag", "tag_before", "was_timed_out", "is_bot", "is_admin", "is_booster", "timed_out", "account_age", "joined", "roles", "level", "warnings", "has_role", "messages", "strikes",
 ];
 const BUILTIN_SERVER: &[&str] = &["id", "name", "member_count", "boosts", "boost_level", "raid_mode", "joins"];
 const BUILTIN_MESSAGE: &[&str] = &[

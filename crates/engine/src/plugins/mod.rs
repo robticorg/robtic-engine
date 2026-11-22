@@ -108,6 +108,21 @@ impl Plugins {
         true
     }
 
+    /// The tag a member wore when the engine last looked (kept in Redis, so a restart remembers it).
+    async fn saved_tag(&self, guild: u64, user: u64) -> Option<String> {
+        let mut r = self.redis.clone()?;
+        r.hget(format!("robtic:plugins:tags:{guild}"), user).await.ok().flatten()
+    }
+
+    async fn save_tags(&self, guild: u64, tags: &[(u64, String)]) {
+        if self.mode != Mode::On || tags.is_empty() {
+            return;
+        }
+        let Some(mut r) = self.redis.clone() else { return };
+        let key = format!("robtic:plugins:tags:{guild}");
+        let _: Result<(), _> = r.hset_multiple(&key, tags).await;
+    }
+
     async fn run_log(&self, guild: u64, plugin: &str, entry: Json) {
         let Some(mut r) = self.redis.clone() else { return };
         let key = format!("robtic:plugins:log:{guild}:{plugin}");
@@ -137,6 +152,14 @@ struct Raw<'a> {
     perms: Option<Permissions>,
 }
 
+/// A user's picture on Discord's CDN (their default one when they have none).
+fn avatar_url(user: &User) -> String {
+    match &user.avatar {
+        Some(h) => format!("https://cdn.discordapp.com/avatars/{}/{h}.png?size=256", user.id.get()),
+        None => format!("https://cdn.discordapp.com/embed/avatars/{}.png", (user.id.get() >> 22) % 6),
+    }
+}
+
 fn member_info(cache: &DefaultInMemoryCache, guild: u64, m: Raw<'_>) -> MemberInfo {
     let owner = cache.guild(Id::new(guild)).is_some_and(|g| g.owner_id() == m.user.id);
     let admin_role = m.roles.iter().any(|r| cache.role(*r).is_some_and(|x| x.permissions.contains(Permissions::ADMINISTRATOR)));
@@ -144,6 +167,7 @@ fn member_info(cache: &DefaultInMemoryCache, guild: u64, m: Raw<'_>) -> MemberIn
     MemberInfo {
         id: m.user.id.get().to_string(),
         name: m.nick.map(str::to_string).or_else(|| m.user.global_name.clone()).unwrap_or_else(|| m.user.name.clone()),
+        avatar: avatar_url(m.user),
         is_bot: m.user.bot,
         is_admin: owner || admin_role || m.perms.is_some_and(|p| p.contains(Permissions::ADMINISTRATOR)),
         is_booster: m.premium.is_some(),
@@ -160,7 +184,7 @@ fn member_info(cache: &DefaultInMemoryCache, guild: u64, m: Raw<'_>) -> MemberIn
 }
 
 fn bare_member(user: &User) -> MemberInfo {
-    MemberInfo { id: user.id.get().to_string(), name: user.global_name.clone().unwrap_or_else(|| user.name.clone()), is_bot: user.bot, created_at: created_at(user.id.get()), joined_at: now(), ..Default::default() }
+    MemberInfo { id: user.id.get().to_string(), name: user.global_name.clone().unwrap_or_else(|| user.name.clone()), avatar: avatar_url(user), is_bot: user.bot, created_at: created_at(user.id.get()), joined_at: now(), ..Default::default() }
 }
 
 async fn fetch_member(e: &Engine, guild: u64, user: u64) -> Option<MemberInfo> {
@@ -538,12 +562,12 @@ async fn perform(e: &Arc<Engine>, guild: u64, plugin: &str, origin: &Origin, res
             }
         }
         Effect::StartTimer { name, member, after } => {
-            let u = id(member).ok_or_else(|| anyhow::anyhow!("not a member"))?;
+            let u = if member == eval::SERVER_TIMER { 0 } else { id(member).ok_or_else(|| anyhow::anyhow!("not a member"))? };
             anyhow::ensure!(p.timers.available(), "timers need Redis");
             p.timers.start(&Due::Timer { guild, plugin: plugin.to_string(), member: u, name: name.clone() }, now() + after).await;
         }
         Effect::StopTimer { name, member } => {
-            let u = id(member).ok_or_else(|| anyhow::anyhow!("not a member"))?;
+            let u = if member == eval::SERVER_TIMER { 0 } else { id(member).ok_or_else(|| anyhow::anyhow!("not a member"))? };
             p.timers.stop(&Due::Timer { guild, plugin: plugin.to_string(), member: u, name: name.clone() }).await;
         }
         Effect::ShowForm { id: form, title, fields } => {
@@ -677,6 +701,7 @@ pub async fn on_member_add(e: &Arc<Engine>, m: &MemberAdd) {
     if let Some(t) = &tag {
         info.tag = t.clone();
         info.tag_before = t.clone();
+        e.plugins.save_tags(guild, &[(m.user.id.get(), t.clone())]).await;
     }
     e.plugins.seen.lock().unwrap().insert((guild, m.user.id.get()), Seen { booster: info.is_booster, timed_out: info.timed_out, tag });
     let ev = EventData { kind: "member_join".into(), member: Some(info.id.clone()), ..Default::default() };
@@ -710,7 +735,13 @@ pub async fn on_member_update(e: &Arc<Engine>, m: &MemberUpdate) {
     };
     // Not seen before: assume nothing changed rather than guess a timeout, a boost or a new tag.
     info.was_timed_out = before.as_ref().map(|b| b.timed_out).unwrap_or(info.timed_out);
-    let tag_before = before.as_ref().and_then(|b| b.tag.clone());
+    let mut tag_before = before.as_ref().and_then(|b| b.tag.clone());
+    if tag.is_some() && tag_before.is_none() {
+        tag_before = e.plugins.saved_tag(guild, m.user.id.get()).await;
+    }
+    if let Some(t) = &tag {
+        e.plugins.save_tags(guild, &[(m.user.id.get(), t.clone())]).await;
+    }
     if let Some(t) = &tag {
         info.tag = t.clone();
         info.tag_before = tag_before.clone().unwrap_or_else(|| t.clone());
@@ -960,6 +991,11 @@ pub async fn timer_loop(e: Arc<Engine>) {
             let e = e.clone();
             tokio::spawn(async move {
                 match due {
+                    // A server timer (member 0) runs its rule with no member.
+                    Due::Timer { guild, plugin, member: 0, name } => {
+                        let ev = EventData { kind: "timer".into(), name: Some(name), ..Default::default() };
+                        dispatch(&e, guild, ev, HashMap::new(), Origin::None, Some(plugin)).await;
+                    }
                     Due::Timer { guild, plugin, member, name } => {
                         let Some(info) = fetch_member(&e, guild, member).await else { return };
                         let ev = EventData { kind: "timer".into(), name: Some(name), member: Some(info.id.clone()), ..Default::default() };
@@ -973,6 +1009,77 @@ pub async fn timer_loop(e: Arc<Engine>) {
                 }
             });
         }
+    }
+}
+
+/// Catches up server tags put on or taken off while the engine was away (the built-in feature's start-up sync): for
+/// each server with a plugin that has `tag_change` rules, every member's tag is compared with the one saved in Redis,
+/// and each difference becomes a `tag_change`. A member never seen before counts as having worn no tag. Paced at one
+/// event every two seconds, under the role limit.
+pub async fn tag_sweep(e: Arc<Engine>) {
+    if e.plugins.mode == Mode::Off || e.plugins.redis.is_none() {
+        return;
+    }
+    // Let the gateway settle first.
+    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    let Ok(guilds) = e.plugins.data.installed_guilds().await else { return };
+    for guild in guilds.into_keys() {
+        let Ok(gp) = e.plugins.data.guild(guild).await else { continue };
+        let plugins: Vec<String> = gp.list.iter().filter(|i| i.plugin.rules.iter().any(|r| r.when.kind == "tag_change")).map(|i| i.plugin_id.clone()).collect();
+        if plugins.is_empty() {
+            continue;
+        }
+        let mut after = 0u64;
+        let mut changed = 0usize;
+        loop {
+            let req = match twilight_http::request::Request::builder(&twilight_http::routing::Route::GetGuildMembers { after: Some(after), guild_id: guild, limit: Some(1000) }).build() {
+                Ok(r) => r,
+                Err(_) => break,
+            };
+            let page: Vec<Json> = match e.http.request::<Json>(req).await {
+                Ok(r) => r.model().await.ok().and_then(|j| j.as_array().cloned()).unwrap_or_default(),
+                Err(err) => {
+                    tracing::warn!(guild, "listing members for the tag catch-up failed: {err}");
+                    break;
+                }
+            };
+            if page.is_empty() {
+                break;
+            }
+            let mut seen_now = vec![];
+            for raw in &page {
+                let Some(user) = raw["user"]["id"].as_str().and_then(|s| s.parse::<u64>().ok()) else { continue };
+                after = after.max(user);
+                if raw["user"]["bot"].as_bool() == Some(true) {
+                    continue;
+                }
+                let pg = &raw["user"]["primary_guild"];
+                let tag = match (pg["identity_enabled"].as_bool(), pg["identity_guild_id"].as_str()) {
+                    (Some(true), Some(id)) => id.to_string(),
+                    _ => String::new(),
+                };
+                let before = e.plugins.saved_tag(guild, user).await.unwrap_or_default();
+                seen_now.push((user, tag.clone()));
+                if before == tag {
+                    continue;
+                }
+                let Ok(member) = serde_json::from_value::<twilight_model::guild::Member>(raw.clone()) else { continue };
+                let mut info = member_info(&e.cache, guild, Raw { user: &member.user, nick: member.nick.as_deref(), roles: &member.roles, joined: member.joined_at, premium: member.premium_since, timeout: member.communication_disabled_until, perms: None });
+                info.tag = tag;
+                info.tag_before = before;
+                for p in &plugins {
+                    let ev = EventData { kind: "tag_change".into(), member: Some(info.id.clone()), ..Default::default() };
+                    dispatch(&e, guild, ev, one(info.clone()), Origin::None, Some(p.clone())).await;
+                }
+                changed += 1;
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            e.plugins.save_tags(guild, &seen_now).await;
+            if page.len() < 1000 {
+                break;
+            }
+        }
+        tracing::info!(guild, changed, "server tag catch-up done");
     }
 }
 

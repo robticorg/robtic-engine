@@ -100,8 +100,9 @@ mod tests {
     fn describes_the_settings_page() {
         let d = rrl::describe_source(include_str!("../../rrl/examples/boosts.rrl")).unwrap();
         assert_eq!(d["inputs"][1]["name"], "message");
-        assert_eq!(d["inputs"][1]["default"], "Thanks for boosting, {member.mention}! 💜");
-        assert_eq!(d["inputs"][3]["type"], "image");
+        assert_eq!(d["inputs"][1]["default"], "{server.boosters} thank you for boosting {server.name}! 💜");
+        assert_eq!(d["inputs"][2]["type"], "image");
+        assert_eq!(d["inputs"][4]["default"], 1800.0);
         assert_eq!(d["inputs"][0]["required"], true);
         assert!(rrl::describe_source("plugin").is_none());
     }

@@ -67,7 +67,7 @@ impl Bench {
 
 fn pretend_member(id: &str, now: f64) -> MemberInfo {
     let name = id.split_once(':').map(|(_, n)| n).unwrap_or(id).to_string();
-    MemberInfo { id: id.to_string(), name, created_at: now - 365.0 * 86400.0, joined_at: now - 30.0 * 86400.0, ..Default::default() }
+    MemberInfo { id: id.to_string(), avatar: format!("https://cdn.discordapp.com/embed/avatars/0.png?{id}"), name, created_at: now - 365.0 * 86400.0, joined_at: now - 30.0 * 86400.0, ..Default::default() }
 }
 
 impl World for Bench {
@@ -355,7 +355,9 @@ impl<'a> TestRun<'a> {
                 did.push(Effect::TakeRole { member: t.member, role });
                 continue;
             }
-            let ev = EventData { kind: "timer".into(), name: Some(t.name), member: Some(t.member), ..Default::default() };
+            // A server timer's rule has no member.
+            let member = if t.member == eval::SERVER_TIMER { None } else { Some(t.member) };
+            let ev = EventData { kind: "timer".into(), name: Some(t.name), member, ..Default::default() };
             did.extend(self.fire(&ev));
         }
         self.bench.now = end;

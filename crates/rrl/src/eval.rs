@@ -130,6 +130,8 @@ impl Value {
 pub struct MemberInfo {
     pub id: Id,
     pub name: String,
+    /// Their picture's link.
+    pub avatar: String,
     pub is_bot: bool,
     pub is_admin: bool,
     pub is_booster: bool,
@@ -262,6 +264,9 @@ pub fn settings_from_json(p: &Plugin, saved: &serde_json::Map<String, Json>) -> 
     }
     out
 }
+
+/// The "member" of a server timer (`start timer "x" after 30m for server`).
+pub const SERVER_TIMER: &str = "server";
 
 /// The hidden key holding a table row's id in saved settings.
 pub const ROW_ID: &str = "_id";
@@ -641,6 +646,16 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// Whose timer: a member's, or the server's (`for server`).
+    fn timer_owner(&mut self, a: &Action, ctx: &mut Ctx) -> R<Option<Id>> {
+        if let Some(t) = &a.target {
+            if let Value::Ref(Ref::Server) = self.expr(t, ctx)? {
+                return Ok(Some(SERVER_TIMER.to_string()));
+            }
+        }
+        self.target_member(a, ctx)
+    }
+
     fn opt_text(&mut self, e: &Option<Expr>, ctx: &mut Ctx) -> R<Option<String>> {
         match e {
             Some(e) => {
@@ -732,12 +747,12 @@ impl<'a> Run<'a> {
             }
             "start_timer" => {
                 let after = self.opt_secs(&a.duration, ctx)?.unwrap_or(0.0);
-                if let Some(member) = self.target_member(a, ctx)? {
+                if let Some(member) = self.timer_owner(a, ctx)? {
                     push(self, Effect::StartTimer { name: a.name.clone().unwrap_or_default(), member, after });
                 }
             }
             "stop_timer" => {
-                if let Some(member) = self.target_member(a, ctx)? {
+                if let Some(member) = self.timer_owner(a, ctx)? {
                     push(self, Effect::StopTimer { name: a.name.clone().unwrap_or_default(), member });
                 }
             }
@@ -1000,6 +1015,7 @@ impl<'a> Run<'a> {
                     "id" => Value::Text(m.id),
                     "name" => Value::Text(m.name),
                     "mention" => Value::Text(format!("<@{}>", m.id)),
+                    "avatar" => if m.avatar.is_empty() { Value::Empty } else { Value::Image(m.avatar) },
                     "tag" => Value::Text(m.tag),
                     "tag_before" => Value::Text(m.tag_before),
                     "was_timed_out" => Value::Bool(m.was_timed_out),
