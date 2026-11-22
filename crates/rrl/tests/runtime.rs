@@ -219,3 +219,13 @@ fn missing_required_inputs() {
     let s = Settings::from([("c".to_string(), Value::Channel("1".into()))]);
     assert!(eval::missing_required(&p, &s).is_empty());
 }
+
+#[test]
+fn row_events_check_their_table() {
+    let errs = |body: &str| rrl::check_source(&format!("{HEAD}{body}")).1.errors().map(|d| d.message.clone()).collect::<Vec<_>>().join(" | ");
+    let table = "input partners: table \"Partners\"\n  name: text \"Name\"\n  who: member \"Representative\"\n";
+    assert!(errs("rule \"r\"\nwhen row_added \"nope\"\nthen log \"x\"\n").contains("There's no table input \"nope\""));
+    assert!(errs(&format!("{table}rule \"r\"\nwhen message\nthen log row.name\n")).contains("`row` isn't available in a `message` rule"));
+    assert!(errs(&format!("{table}rule \"r\"\nwhen row_added \"partners\"\nthen log row.nope\n")).contains("has no column `nope`"));
+    assert_eq!(errs(&format!("{table}rule \"r\"\nwhen row_added \"partners\"\nif row.who in input.partners.who\nthen log row.who.mention\n")), "");
+}

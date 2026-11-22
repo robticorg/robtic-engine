@@ -1032,7 +1032,8 @@ pub async fn command_sync_loop(e: Arc<Engine>) {
         return;
     }
     let mut synced: HashMap<u64, i64> = HashMap::new();
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+    // Every 15 s: a partner added on the settings page is announced within seconds.
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
     loop {
         tick.tick().await;
         let Some(&app) = e.plugins.app_id.get() else { continue };
@@ -1053,6 +1054,87 @@ pub async fn command_sync_loop(e: Arc<Engine>) {
                     synced.insert(guild, changed);
                 }
                 Err(err) => tracing::warn!(guild, "syncing plugin commands failed: {err}"),
+            }
+            sync_rows(&e, guild).await;
+        }
+    }
+}
+
+/// A row as stored and compared: its cells, without its id.
+fn row_json(row: &BTreeMap<String, Value>) -> Json {
+    Json::Object(row.iter().filter(|(k, _)| k.as_str() != eval::ROW_ID).map(|(k, v)| (k.clone(), v.to_json())).collect())
+}
+
+fn row_id(row: &BTreeMap<String, Value>) -> String {
+    match row.get(eval::ROW_ID) {
+        Some(Value::Text(id)) if !id.is_empty() => id.clone(),
+        // A row saved without an id: its content is its id (an edit then reads as a removal and an addition).
+        _ => format!("c:{}", row_json(row)),
+    }
+}
+
+/// What changed in a table since the engine last looked: added, edited, removed (the removed ones as they were).
+pub fn diff_rows(seen: &BTreeMap<String, Json>, now: &BTreeMap<String, Json>) -> Vec<(&'static str, Json)> {
+    let mut out = vec![];
+    for (id, row) in now {
+        match seen.get(id) {
+            None => out.push(("row_added", row.clone())),
+            Some(before) if before != row => out.push(("row_edited", row.clone())),
+            _ => {}
+        }
+    }
+    for (id, row) in seen {
+        if !now.contains_key(id) {
+            out.push(("row_removed", row.clone()));
+        }
+    }
+    out
+}
+
+/// Turns rows the server added, edited or removed on a plugin's settings page into `row_added` / `row_edited` /
+/// `row_removed` events, for every table a plugin has row rules for. The first look only notes the rows, so
+/// installing a plugin (or moving to it) never re-announces what's already there.
+async fn sync_rows(e: &Arc<Engine>, guild: u64) {
+    let Ok(gp) = e.plugins.data.guild(guild).await else { return };
+    for inst in &gp.list {
+        for input in inst.plugin.inputs.iter().filter(|i| i.ty == "table") {
+            if !inst.plugin.rules.iter().any(|r| r.when.kind.starts_with("row_") && r.when.arg.as_deref() == Some(input.name.as_str())) {
+                continue;
+            }
+            let rows = match inst.settings.get(&input.name) {
+                Some(Value::Table(r)) => r.clone(),
+                _ => vec![],
+            };
+            let now_rows: BTreeMap<String, Json> = rows.iter().map(|r| (row_id(r), row_json(r))).collect();
+            let seen = match e.plugins.data.seen_rows(guild, &inst.plugin_id, &input.name).await {
+                Ok(s) => s,
+                Err(err) => {
+                    tracing::warn!(guild, plugin = %inst.plugin_id, "reading seen rows failed: {err}");
+                    continue;
+                }
+            };
+            if e.plugins.mode == Mode::On {
+                if let Err(err) = e.plugins.data.save_rows(guild, &inst.plugin_id, &input.name, &now_rows).await {
+                    tracing::warn!(guild, plugin = %inst.plugin_id, "saving seen rows failed: {err}");
+                    continue;
+                }
+            }
+            let Some(seen) = seen else { continue };
+            for (kind, row) in diff_rows(&seen, &now_rows) {
+                let mut values = BTreeMap::new();
+                let mut members = HashMap::new();
+                for c in &input.columns {
+                    let v = Value::from_json(&row[&c.name], &c.ty);
+                    // Their name and roles, when they're in the server (a representative may not be yet).
+                    if let Some(u) = match &v { Value::Member(m) => id(m), _ => None } {
+                        if let Some(info) = fetch_member(e, guild, u).await {
+                            members.insert(u.to_string(), info);
+                        }
+                    }
+                    values.insert(c.name.clone(), v);
+                }
+                let ev = EventData { kind: kind.into(), name: Some(input.name.clone()), row: values, ..Default::default() };
+                dispatch(e, guild, ev, members, Origin::None, Some(inst.plugin_id.clone())).await;
             }
         }
     }
@@ -1120,6 +1202,16 @@ mod tests {
         assert_eq!(parse_duration("soon"), None);
         assert_eq!(plugin_custom_id("rrl:streaks:b:yes"), Some(("streaks", "b", "yes")));
         assert_eq!(plugin_custom_id("ticket:open"), None);
+    }
+
+    #[test]
+    fn rows_added_edited_removed() {
+        let j = |v: &str| serde_json::from_str::<Json>(v).unwrap();
+        let seen = BTreeMap::from([("a".to_string(), j(r#"{"name":"A"}"#)), ("b".to_string(), j(r#"{"name":"B"}"#))]);
+        let now = BTreeMap::from([("a".to_string(), j(r#"{"name":"A2"}"#)), ("c".to_string(), j(r#"{"name":"C"}"#))]);
+        let kinds: Vec<(&str, String)> = diff_rows(&seen, &now).into_iter().map(|(k, r)| (k, r["name"].as_str().unwrap().to_string())).collect();
+        assert_eq!(kinds, vec![("row_edited", "A2".into()), ("row_added", "C".into()), ("row_removed", "B".into())]);
+        assert!(diff_rows(&now, &now).is_empty());
     }
 
     #[test]

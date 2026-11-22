@@ -32,6 +32,8 @@ pub enum Ty {
     Lists,
     Options,
     Answers,
+    /// A row of a table input (`row` in `row_added` / `row_edited` / `row_removed` rules), by the table's name.
+    Row(String),
     /// Something already reported: matches anything, so one mistake gives one error.
     Unknown,
 }
@@ -73,6 +75,7 @@ impl Ty {
             Ty::Lists => "`list`".into(),
             Ty::Options => "`option`".into(),
             Ty::Answers => "`answer`".into(),
+            Ty::Row(_) => "a row".into(),
             Ty::Unknown => "a value".into(),
         }
     }
@@ -114,6 +117,7 @@ fn simple_ty(name: &str, allowed: &[&str]) -> Option<Ty> {
         "channel" => Ty::Channel,
         "member" => Ty::Member,
         "emoji" => Ty::Emoji,
+        "image" => Ty::Image,
         _ => return None,
     })
 }
@@ -121,7 +125,7 @@ fn simple_ty(name: &str, allowed: &[&str]) -> Option<Ty> {
 const STORE_TYPES: &[&str] = &["number", "text", "bool", "duration", "time", "date"];
 const OPTION_TYPES: &[&str] = &["text", "number", "bool", "member", "role", "channel", "duration"];
 const FIELD_TYPES: &[&str] = &["text", "long_text", "number"];
-const COLUMN_TYPES: &[&str] = &["text", "number", "duration", "role", "channel", "emoji"];
+const COLUMN_TYPES: &[&str] = &["text", "number", "duration", "role", "channel", "emoji", "member", "image"];
 const BOTS: &[&str] = &["system", "ticket", "staff", "guard", "voice"];
 
 // ── events ────────────────────────────────────────────────────────────────────────────────────────
@@ -136,6 +140,8 @@ struct EventInfo {
     value: bool,
     emoji: bool,
     minutes: bool,
+    /// `row`: a row of a table input the server added, edited or removed on the settings page.
+    row: bool,
     /// Needs a name: `command "x"`.
     named: bool,
     /// `reply … private`, `show form` work here.
@@ -154,12 +160,13 @@ fn event_info(kind: &str) -> Option<EventInfo> {
         "button" | "select" => EventInfo { member: true, channel: true, message: true, value: true, named: true, interactive: true, ..e },
         "form" => EventInfo { member: true, channel: true, answer: true, named: true, interactive: true, ..e },
         "timer" => EventInfo { member: true, named: true, ..e },
+        "row_added" | "row_edited" | "row_removed" => EventInfo { row: true, named: true, ..e },
         "schedule" => e,
         _ => return None,
     })
 }
 
-const EVENTS: &str = "message, message_edit, member_join, member_leave, member_update, boost, boost_end, tag_change, reaction_add, reaction_remove, voice_join, voice_leave, command, button, select, form, timer, schedule";
+const EVENTS: &str = "message, message_edit, member_join, member_leave, member_update, boost, boost_end, tag_change, reaction_add, reaction_remove, voice_join, voice_leave, command, button, select, form, timer, schedule, row_added, row_edited, row_removed";
 
 #[derive(Debug, Clone, Default)]
 struct Ctx {
@@ -167,6 +174,8 @@ struct Ctx {
     info: EventInfo,
     command: Option<String>,
     form: Option<String>,
+    /// The table input a row event is about.
+    table: Option<String>,
     lets: HashMap<String, Ty>,
     in_test: bool,
     in_input_default: bool,
@@ -182,6 +191,7 @@ impl Ctx {
             info,
             command: if ev.kind == "command" { ev.arg.clone() } else { None },
             form: if ev.kind == "form" { ev.arg.clone() } else { None },
+            table: if ev.kind.starts_with("row_") { ev.arg.clone() } else { None },
             ..Default::default()
         }
     }
@@ -377,7 +387,7 @@ impl<'a> Checker<'a> {
                         self.error(col.span, format!("The column `{}` is written twice.", col.name));
                     }
                     if simple_ty(&col.ty, COLUMN_TYPES).is_none() {
-                        self.error(col.span, format!("`{}` can't be a column. Use text, number, duration, role, channel or emoji.", col.ty));
+                        self.error(col.span, format!("`{}` can't be a column. Use text, number, duration, role, channel, emoji, member or image.", col.ty));
                     }
                 }
                 if i.default.is_some() {
@@ -607,6 +617,11 @@ impl<'a> Checker<'a> {
                     }
                     "timer" => {
                         self.timers_handled.entry(name.clone()).or_insert(ev.span);
+                    }
+                    "row_added" | "row_edited" | "row_removed" => {
+                        if !self.inputs.get(name.as_str()).is_some_and(|i| i.ty == "table") {
+                            self.error(ev.span, format!("There's no table input \"{name}\". Rows come from a `table` input: `when {} \"partners\"`.", ev.kind));
+                        }
                     }
                     _ => {
                         self.button_rules.insert(name.clone());
@@ -954,6 +969,7 @@ impl<'a> Checker<'a> {
                             match event.as_str() {
                                 "command" if !self.commands.contains_key(a.as_str()) => self.error(*span, format!("There's no command \"{a}\".")),
                                 "form" if !self.forms.contains_key(a.as_str()) => self.error(*span, format!("There's no form \"{a}\".")),
+                                "row_added" | "row_edited" | "row_removed" if !self.inputs.get(a.as_str()).is_some_and(|i| i.ty == "table") => self.error(*span, format!("There's no table input \"{a}\".")),
                                 _ if !info.named => self.error(*span, format!("`when {event}` doesn't take a name.")),
                                 _ => {}
                             }
@@ -969,6 +985,7 @@ impl<'a> Checker<'a> {
                         let want = match event.as_str() {
                             "command" => arg.as_deref().and_then(|c| self.commands.get(c)).and_then(|c| c.options.iter().find(|o| &o.name == k)).map(|o| simple_ty(&o.ty, OPTION_TYPES).unwrap_or(Ty::Unknown)),
                             "form" => arg.as_deref().and_then(|f| self.forms.get(f)).and_then(|f| f.fields.iter().find(|o| &o.name == k)).map(|o| simple_ty(&o.ty, FIELD_TYPES).unwrap_or(Ty::Unknown)),
+                            "row_added" | "row_edited" | "row_removed" => arg.as_deref().and_then(|t| self.inputs.get(t)).and_then(|i| i.columns.iter().find(|c| &c.name == k)).map(|c| simple_ty(&c.ty, COLUMN_TYPES).unwrap_or(Ty::Unknown)),
                             _ => Some(Ty::Unknown),
                         };
                         match want {
@@ -1197,6 +1214,11 @@ impl<'a> Checker<'a> {
                     missing(self, name)
                 }
             }
+            "row" => match (&ctx.table, i.row) {
+                (Some(t), true) => Ty::Row(t.clone()),
+                (None, true) => Ty::Unknown,
+                _ => missing(self, name),
+            },
             "server" => Ty::Server,
             "input" => Ty::Inputs,
             "list" => Ty::Lists,
@@ -1347,6 +1369,14 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+            Ty::Row(t) => match self.inputs.get(t.as_str()).and_then(|i| i.columns.iter().find(|c| c.name == name)) {
+                Some(c) => simple_ty(&c.ty, COLUMN_TYPES).unwrap_or(Ty::Unknown),
+                None => {
+                    let cols: Vec<&str> = self.inputs.get(t.as_str()).map(|i| i.columns.iter().map(|c| c.name.as_str()).collect()).unwrap_or_default();
+                    self.error(span, format!("The table `{t}` has no column `{name}`. Its columns: {}.", cols.join(", ")));
+                    Ty::Unknown
+                }
+            },
             Ty::Answers => {
                 let form = ctx.form.as_deref().and_then(|f| self.forms.get(f).copied());
                 match form.and_then(|f| f.fields.iter().find(|o| o.name == name)) {
@@ -1635,7 +1665,7 @@ const BUILTIN_MESSAGE: &[&str] = &[
 ];
 const FUNCTIONS: &[&str] = &["max", "min", "round", "random", "choose", "lower", "upper", "normalize", "length", "any_word", "plural", "top"];
 const RESERVED: &[&str] = &[
-    "member", "message", "channel", "server", "input", "list", "option", "answer", "value", "emoji", "minutes", "here", "now", "today", "yesterday", "on", "off", "yes", "no", "true", "false", "and", "or", "not", "if", "then", "else", "in",
+    "member", "message", "channel", "server", "input", "list", "option", "answer", "value", "emoji", "minutes", "row", "here", "now", "today", "yesterday", "on", "off", "yes", "no", "true", "false", "and", "or", "not", "if", "then", "else", "in",
 ];
 
 fn needs_word(action: &str) -> &'static str {

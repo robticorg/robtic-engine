@@ -53,6 +53,7 @@ pub enum Ref {
     Lists,
     Options,
     Answers,
+    Row,
 }
 
 impl Value {
@@ -193,6 +194,8 @@ pub struct EventData {
     pub message: Option<MessageInfo>,
     pub options: BTreeMap<String, Value>,
     pub answers: BTreeMap<String, Value>,
+    /// The table row of a `row_added` / `row_edited` / `row_removed` event (the row as it was, for a removal).
+    pub row: BTreeMap<String, Value>,
     pub value: Option<String>,
     pub emoji: Option<String>,
     pub minutes: Option<f64>,
@@ -240,7 +243,14 @@ pub fn settings_from_json(p: &Plugin, saved: &serde_json::Map<String, Json>) -> 
                 Some(rows) => Value::Table(
                     rows.iter()
                         .filter_map(|r| r.as_object())
-                        .map(|r| i.columns.iter().map(|c| (c.name.clone(), r.get(&c.name).map(|x| Value::from_json(x, &c.ty)).unwrap_or(Value::Empty))).collect())
+                        .map(|r| {
+                            let mut row: BTreeMap<String, Value> = i.columns.iter().map(|c| (c.name.clone(), r.get(&c.name).map(|x| Value::from_json(x, &c.ty)).unwrap_or(Value::Empty))).collect();
+                            // The row's id (set by the dashboard): how added, edited and removed rows are told apart.
+                            if let Some(id) = r.get(ROW_ID).and_then(Json::as_str) {
+                                row.insert(ROW_ID.into(), Value::Text(id.to_string()));
+                            }
+                            row
+                        })
                         .collect(),
                 ),
                 None => Value::Empty,
@@ -252,6 +262,9 @@ pub fn settings_from_json(p: &Plugin, saved: &serde_json::Map<String, Json>) -> 
     }
     out
 }
+
+/// The hidden key holding a table row's id in saved settings.
+pub const ROW_ID: &str = "_id";
 
 /// Required inputs the server hasn't filled: the plugin can't be switched on until this is empty.
 pub fn missing_required(p: &Plugin, settings: &Settings) -> Vec<String> {
@@ -956,6 +969,7 @@ impl<'a> Run<'a> {
             "list" => Value::Ref(Ref::Lists),
             "option" => Value::Ref(Ref::Options),
             "answer" => Value::Ref(Ref::Answers),
+            "row" => Value::Ref(Ref::Row),
             "value" => ev.value.clone().map(Value::Text).unwrap_or(Value::Empty),
             "emoji" => ev.emoji.clone().map(Value::Emoji).unwrap_or(Value::Empty),
             "minutes" => ev.minutes.map(Value::Number).unwrap_or(Value::Empty),
@@ -1034,6 +1048,7 @@ impl<'a> Run<'a> {
             },
             Value::Ref(Ref::Options) => ctx.event.options.get(name).cloned().unwrap_or(Value::Empty),
             Value::Ref(Ref::Answers) => ctx.event.answers.get(name).cloned().unwrap_or(Value::Empty),
+            Value::Ref(Ref::Row) => ctx.event.row.get(name).cloned().unwrap_or(Value::Empty),
             Value::Table(rows) => Value::List(rows.iter().map(|r| r.get(name).cloned().unwrap_or(Value::Empty)).collect()),
             _ => Value::Empty,
         })

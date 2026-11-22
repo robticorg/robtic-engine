@@ -3,6 +3,8 @@
 //! - `plugininstalls` `{ guildId, pluginId, version, enabled, settings: { <input>: json }, updatedAt }`
 //! - `pluginversions` `{ pluginId, version, code }`: the Robtic Rules source, checked here before it runs
 //! - `pluginstore` `{ guildId, pluginId, scope: "member"|"server", memberId?, data: { <key>: json } }`
+//! - `pluginrows` `{ guildId, pluginId, input, rows: [{ id, row }] }`: the rows of each table input as the engine last
+//!   saw them, so a row the server adds, edits or removes on the settings page becomes an event
 //! - `serverconfigs.language` (the System bot's): which side of bilingual text a server reads
 //!
 //! Installs are cached per guild for 30 s (the dashboard promises "within a minute"), checked plugins by version.
@@ -239,6 +241,24 @@ impl Data {
         Ok(())
     }
 
+    // ── table rows the engine has seen ────────────────────────────────────────────────────────────
+
+    /// `None`: never looked at (the first look only notes the rows).
+    pub async fn seen_rows(&self, guild: u64, plugin: &str, input: &str) -> Result<Option<BTreeMap<String, Json>>> {
+        let d = self.col("pluginrows").find_one(doc! { "guildId": guild.to_string(), "pluginId": plugin, "input": input }).await?;
+        Ok(d.map(|d| {
+            d.get_array("rows")
+                .map(|a| a.iter().filter_map(Bson::as_document).filter_map(|r| Some((r.get_str("id").ok()?.to_string(), json_of(r.get("row")?.clone())))).collect())
+                .unwrap_or_default()
+        }))
+    }
+
+    pub async fn save_rows(&self, guild: u64, plugin: &str, input: &str, rows: &BTreeMap<String, Json>) -> Result<()> {
+        let list: Vec<Document> = rows.iter().map(|(id, row)| Ok(doc! { "id": id, "row": mongodb::bson::to_bson(row)? })).collect::<Result<_>>()?;
+        self.col("pluginrows").update_one(doc! { "guildId": guild.to_string(), "pluginId": plugin, "input": input }, doc! { "$set": { "rows": list } }).upsert(true).await?;
+        Ok(())
+    }
+
     // ── what the System bot keeps ─────────────────────────────────────────────────────────────────
 
     /// `member.level`: the combined level (`activityxps`).
@@ -328,6 +348,27 @@ mod mongo_tests {
         cmds.insert("streak".to_string(), (55_u64, "h".to_string()));
         data.save_registered(1, &cmds).await.unwrap();
         assert_eq!(data.registered(1).await.unwrap(), cmds);
+        db.drop().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod mongo_rows_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore]
+    async fn seen_rows_round_trip() {
+        let Ok(uri) = std::env::var("ENGINE_TEST_MONGO") else { return };
+        let db = mongodb::Client::with_uri_str(&uri).await.unwrap().database("robtic_engine_rows_test");
+        db.drop().await.unwrap();
+        let data = Data::new(db.clone());
+        assert_eq!(data.seen_rows(1, "partners", "partners").await.unwrap(), None, "never looked at");
+        let rows = BTreeMap::from([("r1".to_string(), serde_json::json!({ "name": "Robtic", "representative": "123456789012345678" }))]);
+        data.save_rows(1, "partners", "partners", &rows).await.unwrap();
+        assert_eq!(data.seen_rows(1, "partners", "partners").await.unwrap(), Some(rows));
+        data.save_rows(1, "partners", "partners", &BTreeMap::new()).await.unwrap();
+        assert_eq!(data.seen_rows(1, "partners", "partners").await.unwrap(), Some(BTreeMap::new()), "an empty table is still looked at");
         db.drop().await.unwrap();
     }
 }

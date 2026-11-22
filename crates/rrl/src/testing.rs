@@ -263,6 +263,9 @@ impl<'a> TestRun<'a> {
                 "form" => {
                     ev.answers.insert(k.clone(), v);
                 }
+                "row_added" | "row_edited" | "row_removed" => {
+                    ev.row.insert(k.clone(), v);
+                }
                 _ => match k.as_str() {
                     "value" => ev.value = Some(if let Value::Text(s) = v { s } else { String::new() }),
                     "emoji" => ev.emoji = Some(if let Value::Emoji(s) | Value::Text(s) = v { s } else { String::new() }),
@@ -273,6 +276,10 @@ impl<'a> TestRun<'a> {
                     }
                 },
             }
+        }
+        if kind.starts_with("row_") {
+            ev.member = None;
+            ev.channel = None;
         }
         if kind == "member_join" {
             self.bench.joins.push(self.bench.now);
