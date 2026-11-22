@@ -223,6 +223,10 @@ pub trait World {
     /// This plugin's stored values for a member, as saved (JSON per key).
     fn member_store(&self, id: &str) -> BTreeMap<String, Json>;
     fn server_store(&self) -> BTreeMap<String, Json>;
+    /// This plugin's stored values for one table row (`store row.…`), by the row's id.
+    fn row_store(&self, _row: &str) -> BTreeMap<String, Json> {
+        BTreeMap::new()
+    }
     /// The highest `n` members by a stored number, best first.
     fn top(&self, key: &str, n: usize) -> Vec<(Id, f64)>;
     fn count(&self, c: Counter<'_>) -> f64;
@@ -314,6 +318,21 @@ pub struct OutButton {
     pub id: String,
     pub label: String,
     pub style: String,
+    /// The table row it was posted for (clicking it brings `row`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<String>,
+}
+
+/// Where `send … as <store>` keeps its message, and the message kept there now (to edit instead of posting again).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Keep {
+    /// `member`, `server` or `row`.
+    pub scope: String,
+    /// The member's or row's id ("" for the server).
+    pub owner: String,
+    pub key: String,
+    /// `"<channel id>/<message id>"`, when one is kept.
+    pub existing: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -329,7 +348,14 @@ pub struct OutField {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Effect {
     Reply { message: OutMessage, private: bool, delete_after: Option<f64> },
-    Send { channel: Id, message: OutMessage },
+    Send {
+        channel: Id,
+        message: OutMessage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep: Option<Keep>,
+    },
+    /// A message the plugin posted and kept (`delete row.post`), `"<channel id>/<message id>"`.
+    DeleteMessage { reference: String },
     Dm { member: Id, message: OutMessage },
     React { emoji: String },
     GiveRole { member: Id, role: Id, for_secs: Option<f64> },
@@ -354,6 +380,7 @@ impl Effect {
     pub fn test_word(&self) -> &'static str {
         match self {
             Effect::Reply { .. } => "reply",
+            Effect::Send { keep: Some(Keep { existing: Some(_), .. }), .. } => "edit",
             Effect::Send { .. } => "send",
             Effect::Dm { .. } => "dm",
             Effect::React { .. } => "reaction",
@@ -393,6 +420,9 @@ pub struct Outcome {
     pub effects: Vec<Effect>,
     pub member_writes: BTreeMap<Id, MemberWrite>,
     pub server_writes: BTreeMap<String, Json>,
+    /// `store row.…` values, by row id.
+    #[serde(default)]
+    pub row_writes: BTreeMap<Id, MemberWrite>,
     pub log: Vec<LogLine>,
     /// Work done, for the run log.
     pub steps: usize,
@@ -435,6 +465,7 @@ struct MemberOverlay {
 struct State {
     members: BTreeMap<Id, MemberOverlay>,
     server: BTreeMap<String, Value>,
+    rows: BTreeMap<Id, MemberOverlay>,
     effects: Vec<Effect>,
 }
 
@@ -468,7 +499,7 @@ impl<'a> Run<'a> {
             w,
             now: w.now(),
             ar,
-            st: State { members: BTreeMap::new(), server: BTreeMap::new(), effects: vec![] },
+            st: State { members: BTreeMap::new(), server: BTreeMap::new(), rows: BTreeMap::new(), effects: vec![] },
             log: vec![],
             steps: 0,
             rng: w.seed() | 1,
@@ -483,7 +514,8 @@ impl<'a> Run<'a> {
             member_writes.insert(id, MemberWrite { clear: o.cleared, set });
         }
         let server_writes = self.st.server.into_iter().map(|(k, v)| (k, v.to_json())).collect();
-        Outcome { effects: self.st.effects, member_writes, server_writes, log: self.log, steps: self.steps }
+        let row_writes = self.st.rows.into_iter().map(|(id, o)| (id, MemberWrite { clear: false, set: o.vals.into_iter().map(|(k, v)| (k, v.to_json())).collect() })).collect();
+        Outcome { effects: self.st.effects, member_writes, server_writes, row_writes, log: self.log, steps: self.steps }
     }
 
     fn matches(&mut self, rule: &Rule, ev: &EventData) -> bool {
@@ -584,6 +616,10 @@ impl<'a> Run<'a> {
         match self.expr(base, ctx)? {
             Value::Member(id) if decl(Scope::Member) => Ok((Scope::Member, Some(id), name.clone())),
             Value::Ref(Ref::Server) if decl(Scope::Server) => Ok((Scope::Server, None, name.clone())),
+            Value::Ref(Ref::Row) if decl(Scope::Row) => match ctx.event.row.get(ROW_ID) {
+                Some(Value::Text(id)) if !id.is_empty() => Ok((Scope::Row, Some(id.clone()), name.clone())),
+                _ => Err(Fail(format!("This row has no id, so `row.{name}` can't be kept."))),
+            },
             Value::Empty => Err(Fail(format!("There's no member to store `{name}` for."))),
             _ => Err(Fail(format!("`{name}` isn't stored."))),
         }
@@ -596,6 +632,9 @@ impl<'a> Run<'a> {
             }
             Scope::Server => {
                 self.st.server.insert(key, v);
+            }
+            Scope::Row => {
+                self.st.rows.entry(who.unwrap_or_default()).or_default().vals.insert(key, v);
             }
         }
     }
@@ -619,6 +658,13 @@ impl<'a> Run<'a> {
                 Some(v) => Some(v.clone()),
                 None => self.w.server_store().get(key).map(|j| Value::from_json(j, &decl.ty)),
             },
+            Scope::Row => {
+                let id = who.unwrap_or_default();
+                match self.st.rows.get(id).and_then(|o| o.vals.get(key)) {
+                    Some(v) => Some(v.clone()),
+                    None => self.w.row_store(id).get(key).map(|j| Value::from_json(j, &decl.ty)),
+                }
+            }
         };
         match current {
             Some(v) if !matches!(v, Value::Empty) => Ok(v),
@@ -699,7 +745,24 @@ impl<'a> Run<'a> {
                 // Sending to a channel that isn't picked does nothing (§7).
                 if let Some(channel) = channel {
                     let message = self.out_message(a, ctx)?;
-                    push(self, Effect::Send { channel, message });
+                    // `as row.post`: where the message is kept, and the one kept there now (edited instead).
+                    let keep = match &a.value {
+                        Some(v) => {
+                            let (scope, owner, key) = self.store_target(v, ctx)?;
+                            let existing = match self.read_store(scope, owner.as_deref(), &key, ctx)? {
+                                Value::Text(r) if r.contains('/') => Some(r),
+                                _ => None,
+                            };
+                            let scope = match scope {
+                                Scope::Member => "member",
+                                Scope::Server => "server",
+                                Scope::Row => "row",
+                            };
+                            Some(Keep { scope: scope.into(), owner: owner.unwrap_or_default(), key, existing })
+                        }
+                        None => None,
+                    };
+                    push(self, Effect::Send { channel, message, keep });
                 }
             }
             "dm" => {
@@ -767,7 +830,16 @@ impl<'a> Run<'a> {
                 }
                 push(self, Effect::ShowForm { id, title, fields });
             }
-            "delete" => push(self, Effect::Delete),
+            "delete" => match &a.value {
+                Some(v) => {
+                    if let Value::Text(r) = self.expr(v, ctx)? {
+                        if r.contains('/') {
+                            push(self, Effect::DeleteMessage { reference: r });
+                        }
+                    }
+                }
+                None => push(self, Effect::Delete),
+            },
             "warn" | "jail" => {
                 let reason = self.opt_text(&a.value, ctx)?;
                 if let Some(member) = self.event_member(ctx) {
@@ -879,7 +951,12 @@ impl<'a> Run<'a> {
         }
         for b in &a.buttons {
             let label = self.text_of(&b.label, ctx)?;
-            m.buttons.push(OutButton { id: b.id.clone(), label, style: b.style.clone().unwrap_or_else(|| "secondary".into()) });
+            // Posted for a table row: clicking it brings that row.
+            let row = match ctx.event.row.get(ROW_ID) {
+                Some(Value::Text(id)) if !id.is_empty() => Some(id.clone()),
+                _ => None,
+            };
+            m.buttons.push(OutButton { id: b.id.clone(), label, style: b.style.clone().unwrap_or_else(|| "secondary".into()), row });
         }
         Ok(m)
     }
@@ -1064,7 +1141,16 @@ impl<'a> Run<'a> {
             },
             Value::Ref(Ref::Options) => ctx.event.options.get(name).cloned().unwrap_or(Value::Empty),
             Value::Ref(Ref::Answers) => ctx.event.answers.get(name).cloned().unwrap_or(Value::Empty),
-            Value::Ref(Ref::Row) => ctx.event.row.get(name).cloned().unwrap_or(Value::Empty),
+            Value::Ref(Ref::Row) => match ctx.event.row.get(name) {
+                Some(v) => v.clone(),
+                None => match ctx.event.row.get(ROW_ID) {
+                    Some(Value::Text(id)) if self.store_decl(Scope::Row, name).is_some() => {
+                        let id = id.clone();
+                        self.read_store(Scope::Row, Some(&id), name, ctx)?
+                    }
+                    _ => Value::Empty,
+                },
+            },
             Value::Table(rows) => Value::List(rows.iter().map(|r| r.get(name).cloned().unwrap_or(Value::Empty)).collect()),
             _ => Value::Empty,
         })

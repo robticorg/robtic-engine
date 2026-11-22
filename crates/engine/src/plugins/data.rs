@@ -176,6 +176,22 @@ impl Data {
         Ok(out)
     }
 
+    /// `store row.…` values of one table row.
+    pub async fn row_store(&self, guild: u64, plugin: &str, row: &str) -> Result<BTreeMap<String, Json>> {
+        let d = self.col("pluginstore").find_one(doc! { "guildId": guild.to_string(), "pluginId": plugin, "scope": "row", "memberId": row }).await?;
+        Ok(doc_json(d.as_ref().and_then(|d| d.get_document("data").ok())))
+    }
+
+    /// Keeps one stored value (where `send … as` put its message).
+    pub async fn keep(&self, guild: u64, plugin: &str, scope: &str, owner: &str, key: &str, value: &str) -> Result<()> {
+        let mut filter = doc! { "guildId": guild.to_string(), "pluginId": plugin, "scope": scope };
+        if scope != "server" {
+            filter.insert("memberId", owner);
+        }
+        self.col("pluginstore").update_one(filter, doc! { "$set": { format!("data.{key}"): value } }).upsert(true).await?;
+        Ok(())
+    }
+
     pub async fn server_store(&self, guild: u64, plugin: &str) -> Result<BTreeMap<String, Json>> {
         let d = self.col("pluginstore").find_one(doc! { "guildId": guild.to_string(), "pluginId": plugin, "scope": "server" }).await?;
         Ok(doc_json(d.as_ref().and_then(|d| d.get_document("data").ok())))
@@ -231,6 +247,12 @@ impl Data {
                 continue;
             }
             col.update_one(doc! { "guildId": &gid, "pluginId": plugin, "scope": "member", "memberId": member }, u).upsert(true).await?;
+        }
+        for (row, w) in &out.row_writes {
+            let u = update(false, &w.set)?;
+            if !u.is_empty() {
+                col.update_one(doc! { "guildId": &gid, "pluginId": plugin, "scope": "row", "memberId": row }, u).upsert(true).await?;
+            }
         }
         if !out.server_writes.is_empty() {
             let u = update(false, &out.server_writes)?;
@@ -369,6 +391,16 @@ mod mongo_rows_tests {
         assert_eq!(data.seen_rows(1, "partners", "partners").await.unwrap(), Some(rows));
         data.save_rows(1, "partners", "partners", &BTreeMap::new()).await.unwrap();
         assert_eq!(data.seen_rows(1, "partners", "partners").await.unwrap(), Some(BTreeMap::new()), "an empty table is still looked at");
+        // Row storage: a run's row writes, and the message `send … as row.post` kept.
+        let mut out = rrl::eval::Outcome::default();
+        out.row_writes.insert("r1".into(), rrl::eval::MemberWrite { clear: false, set: BTreeMap::from([("number".to_string(), serde_json::json!(3))]) });
+        data.write(1, "partners", &out).await.unwrap();
+        data.keep(1, "partners", "row", "r1", "post", "10/20").await.unwrap();
+        let r = data.row_store(1, "partners", "r1").await.unwrap();
+        assert_eq!(r.get("number"), Some(&serde_json::json!(3)));
+        assert_eq!(r.get("post"), Some(&serde_json::json!("10/20")));
+        data.keep(1, "partners", "server", "", "last", "1/2").await.unwrap();
+        assert_eq!(data.server_store(1, "partners").await.unwrap().get("last"), Some(&serde_json::json!("1/2")));
         db.drop().await.unwrap();
     }
 }

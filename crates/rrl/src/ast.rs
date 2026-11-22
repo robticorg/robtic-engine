@@ -63,6 +63,9 @@ pub struct ListDecl {
 pub enum Scope {
     Member,
     Server,
+    /// One value per row of a table input (`store row.post: text`), read and set in row events and in the button
+    /// rules of buttons those events posted.
+    Row,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,7 +166,7 @@ impl Stmt {
 /// | kind | slots |
 /// |---|---|
 /// | reply | message, private, duration (`for`), buttons |
-/// | send | message, target (channel), buttons |
+/// | send | message, target (channel), buttons, value (`as row.post`: edit the message kept there, or post and keep it) |
 /// | dm | target (member), message, buttons |
 /// | react | value (emoji) |
 /// | give_role / take_role | value (role), duration (`for`), target (`to` / `from`) |
@@ -171,7 +174,7 @@ impl Stmt {
 /// | give_points | value (amount), extra (reason), target (`to`) |
 /// | start_timer / stop_timer | name, duration (`after`), target (`for`) |
 /// | show_form | name |
-/// | delete | — |
+/// | delete | value (a kept message: `delete row.post`), else the event's message |
 /// | warn / jail / alert / log | value (text) |
 /// | mute / timeout | duration, value (reason) |
 /// | strike | name |

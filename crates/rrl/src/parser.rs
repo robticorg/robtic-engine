@@ -342,10 +342,11 @@ impl Parser {
     }
 
     fn store(&mut self, span: Span) -> R<Store> {
-        let scope = match self.ident("`member` or `server`")?.as_str() {
+        let scope = match self.ident("`member`, `server` or `row`")?.as_str() {
             "member" => Scope::Member,
             "server" => Scope::Server,
-            _ => return Err(Diagnostic::error(span.line, span.col + 6, "Storage is per member or per server: `store member.streak: number = 0`.")),
+            "row" => Scope::Row,
+            _ => return Err(Diagnostic::error(span.line, span.col + 6, "Storage is per member, per server or per table row: `store member.streak: number = 0`.")),
         };
         self.expect_sym(".", "between `member` / `server` and the name")?;
         let name = self.ident("the stored value's name")?;
@@ -609,6 +610,9 @@ impl Parser {
                 a.message = Some(self.message()?);
                 self.expect_name("to", "and where to send it: `send \"Hi\" to input.channel`")?;
                 a.target = Some(self.expr()?);
+                if self.eat_name("as") {
+                    a.value = Some(self.expr()?);
+                }
                 self.buttons(&mut a)?;
             }
             "dm" => {
@@ -679,7 +683,11 @@ impl Parser {
                 a.kind = "show_form".into();
                 a.name = Some(self.quoted("the form's id")?);
             }
-            "delete" => {}
+            "delete" => {
+                if !matches!(self.peek(), Tok::Newline | Tok::Eof | Tok::Dedent) && !self.is_sym(",") {
+                    a.value = Some(self.expr()?);
+                }
+            }
             "warn" | "jail" | "alert" | "log" => {
                 if word == "warn" || word == "log" || self.starts_text() {
                     a.value = Some(self.expr()?);
@@ -811,7 +819,7 @@ impl Parser {
             }
             "wait" => Ok(TestStep::Wait { duration: self.expr()?, span }),
             "expect" => {
-                let is_action = matches!(self.peek(), Tok::Name(n) if matches!(n.as_str(), "nothing" | "reply" | "send" | "dm" | "reaction" | "role"))
+                let is_action = matches!(self.peek(), Tok::Name(n) if matches!(n.as_str(), "nothing" | "reply" | "send" | "edit" | "dm" | "reaction" | "role"))
                     && (matches!(self.peek_at(1), Tok::Newline | Tok::Eof | Tok::Dedent) || self.is_name_at(1, "contains"));
                 if is_action {
                     let action = self.ident("")?;
@@ -961,6 +969,10 @@ impl Parser {
         if self.is_name("as") {
             let is_top = matches!(&e.kind, ExprKind::Call { func, .. } if matches!(&func.kind, ExprKind::Name { name } if name == "top"));
             if !is_top {
+                // `send … to input.channel as row.post`: the `as` belongs to the action, not to this value.
+                if !matches!(self.peek_at(1), Tok::Text(_)) {
+                    return Ok(e);
+                }
                 return self.err("`as` only follows `top(…)`: `top(member.streak, 5) as \"{rank}. {name}\"`.");
             }
             self.bump();

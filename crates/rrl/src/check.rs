@@ -225,6 +225,9 @@ struct Checker<'a> {
     inputs: HashMap<&'a str, &'a Input>,
     member_store: HashMap<&'a str, &'a Store>,
     server_store: HashMap<&'a str, &'a Store>,
+    row_store: HashMap<&'a str, &'a Store>,
+    /// Buttons posted in a row rule carry that row: button id → table.
+    button_tables: HashMap<String, String>,
     checks: HashMap<&'a str, &'a Check>,
     lists: HashMap<&'a str, &'a ListDecl>,
     commands: HashMap<&'a str, &'a Command>,
@@ -252,6 +255,8 @@ pub fn check(p: &Plugin) -> Report {
         inputs: HashMap::new(),
         member_store: HashMap::new(),
         server_store: HashMap::new(),
+        row_store: HashMap::new(),
+        button_tables: HashMap::new(),
         checks: HashMap::new(),
         lists: HashMap::new(),
         commands: HashMap::new(),
@@ -298,6 +303,17 @@ impl<'a> Checker<'a> {
         let p = self.p;
         self.header();
         self.declarations();
+        for r in &p.rules {
+            if r.when.kind.starts_with("row_") {
+                if let Some(t) = &r.when.arg {
+                    let mut ids = vec![];
+                    button_ids(&r.then, &mut ids);
+                    for id in ids {
+                        self.button_tables.insert(id, t.clone());
+                    }
+                }
+            }
+        }
         for r in &p.rules {
             self.rule(r);
         }
@@ -422,9 +438,15 @@ impl<'a> Checker<'a> {
         }
 
         for s in &p.stores {
-            let kind = if s.scope == Scope::Member { "member store" } else { "server store" };
+            let kind = match s.scope {
+                Scope::Member => "member store",
+                Scope::Server => "server store",
+                Scope::Row => "row store",
+            };
             dup(self, kind, &s.name, s.span);
-            if s.scope == Scope::Member {
+            if s.scope == Scope::Row {
+                self.row_store.insert(&s.name, s);
+            } else if s.scope == Scope::Member {
                 if BUILTIN_MEMBER.contains(&s.name.as_str()) {
                     self.error(s.span, format!("`member.{}` is already a member field. Pick another name.", s.name));
                 }
@@ -547,7 +569,11 @@ impl<'a> Checker<'a> {
         }
         for s in &p.stores {
             if !self.used_stores.contains(&(s.scope, s.name.clone())) {
-                let scope = if s.scope == Scope::Member { "member" } else { "server" };
+                let scope = match s.scope {
+                    Scope::Member => "member",
+                    Scope::Server => "server",
+                    Scope::Row => "row",
+                };
                 self.warn(s.span, format!("`{scope}.{}` is stored but never used.", s.name));
             }
         }
@@ -599,6 +625,13 @@ impl<'a> Checker<'a> {
             return;
         };
         let mut ctx = Ctx::for_event(ev, info);
+        // A button posted in a row rule brings its row.
+        if matches!(ev.kind.as_str(), "button" | "select") {
+            if let Some(t) = ev.arg.as_ref().and_then(|a| self.button_tables.get(a)) {
+                ctx.table = Some(t.clone());
+                ctx.info.row = true;
+            }
+        }
 
         if info.named {
             match &ev.arg {
@@ -729,6 +762,7 @@ impl<'a> Checker<'a> {
         let (scope, st) = match bt {
             Ty::Member => (Scope::Member, self.member_store.get(name.as_str()).copied()?),
             Ty::Server => (Scope::Server, self.server_store.get(name.as_str()).copied()?),
+            Ty::Row(_) => (Scope::Row, self.row_store.get(name.as_str()).copied()?),
             _ => return None,
         };
         let ty = simple_ty(&st.ty, STORE_TYPES).unwrap_or(Ty::Unknown);
@@ -762,9 +796,8 @@ impl<'a> Checker<'a> {
             self.message(m, ctx);
         }
         for b in &a.buttons {
-            if self.buttons.insert(b.id.clone(), b.span).is_some() {
-                self.error(b.span, format!("The button \"{}\" is used twice. Give each button its own id.", b.id));
-            }
+            // The same button may be posted from several rules (a card posted and later edited): one handler.
+            self.buttons.entry(b.id.clone()).or_insert(b.span);
             self.expect_ty(&b.label, &Ty::Text, ctx, "The button's label");
         }
         match k {
@@ -784,6 +817,13 @@ impl<'a> Checker<'a> {
                 self.perm(Perm::Send, "Send messages");
                 if let Some(t) = &a.target {
                     self.expect_ty(t, &Ty::Channel, ctx, "Where to send it");
+                }
+                // `as row.post`: the message is kept there, and sending again edits it.
+                if let Some(v) = &a.value {
+                    match self.store_target(v, ctx) {
+                        Some((_, _, Ty::Text)) | Some((_, _, Ty::Unknown)) => {}
+                        _ => self.error(v.span, "`as` keeps the message in a stored text value, like `as row.post` (`store row.post: text`)."),
+                    }
                 }
             }
             "dm" => {
@@ -870,10 +910,14 @@ impl<'a> Checker<'a> {
                     self.error(a.span, "A form can only be shown from a command, button or select rule.");
                 }
             }
-            "delete" => {
-                self.perm(Perm::Moderate, "Moderate members (delete messages, warn, mute…)");
-                self.need(ctx, ctx.info.message, a.span, "delete");
-            }
+            "delete" => match &a.value {
+                // `delete row.post`: a message the plugin posted and kept.
+                Some(v) => self.expect_ty(v, &Ty::Text, ctx, "The message to delete"),
+                None => {
+                    self.perm(Perm::Moderate, "Moderate members (delete messages, warn, mute…)");
+                    self.need(ctx, ctx.info.message, a.span, "delete");
+                }
+            },
             "warn" | "jail" | "alert" | "mute" | "timeout" | "strike" | "slowmode" | "lock" => {
                 self.perm(Perm::Moderate, "Moderate members (delete messages, warn, mute…)");
                 if matches!(k, "warn" | "jail" | "mute" | "timeout" | "strike") {
@@ -1376,6 +1420,10 @@ impl<'a> Checker<'a> {
             }
             Ty::Row(t) => match self.inputs.get(t.as_str()).and_then(|i| i.columns.iter().find(|c| c.name == name)) {
                 Some(c) => simple_ty(&c.ty, COLUMN_TYPES).unwrap_or(Ty::Unknown),
+                None if self.row_store.contains_key(name) => {
+                    self.used_stores.insert((Scope::Row, name.to_string()));
+                    simple_ty(&self.row_store[name].ty, STORE_TYPES).unwrap_or(Ty::Unknown)
+                }
                 None => {
                     let cols: Vec<&str> = self.inputs.get(t.as_str()).map(|i| i.columns.iter().map(|c| c.name.as_str()).collect()).unwrap_or_default();
                     self.error(span, format!("The table `{t}` has no column `{name}`. Its columns: {}.", cols.join(", ")));
@@ -1657,7 +1705,7 @@ impl Plugin {
         self.stores.iter().filter(|s| s.scope == Scope::Member).collect()
     }
     fn server_store(&self) -> Vec<&Store> {
-        self.stores.iter().filter(|s| s.scope == Scope::Server).collect()
+        self.stores.iter().filter(|s| s.scope != Scope::Member).collect()
     }
 }
 
@@ -1672,6 +1720,19 @@ const FUNCTIONS: &[&str] = &["max", "min", "round", "random", "choose", "lower",
 const RESERVED: &[&str] = &[
     "member", "message", "channel", "server", "input", "list", "option", "answer", "value", "emoji", "minutes", "row", "here", "now", "today", "yesterday", "on", "off", "yes", "no", "true", "false", "and", "or", "not", "if", "then", "else", "in",
 ];
+
+fn button_ids(list: &[Stmt], out: &mut Vec<String>) {
+    for s in list {
+        match s {
+            Stmt::Action(a) => out.extend(a.buttons.iter().map(|b| b.id.clone())),
+            Stmt::If { then, otherwise, .. } => {
+                button_ids(then, out);
+                button_ids(otherwise, out);
+            }
+            _ => {}
+        }
+    }
+}
 
 fn needs_word(action: &str) -> &'static str {
     match action {

@@ -49,7 +49,14 @@ pub fn message_json(plugin: &str, m: &OutMessage, extra_flags: u64) -> Json {
         .buttons
         .iter()
         .take(5)
-        .map(|b| json!({ "type": 2, "style": style(&b.style), "label": clip(&b.label, 80), "custom_id": format!("rrl:{plugin}:b:{}", b.id) }))
+        .map(|b| {
+            // A button posted for a table row carries the row's id: `rrl:<plugin>:b:<button>|<row>` (100 at most).
+            let id = match &b.row {
+                Some(r) => format!("rrl:{plugin}:b:{}|{r}", b.id),
+                None => format!("rrl:{plugin}:b:{}", b.id),
+            };
+            json!({ "type": 2, "style": style(&b.style), "label": clip(&b.label, 80), "custom_id": clip(&id, 100) })
+        })
         .collect();
     let row = (!buttons.is_empty()).then(|| json!({ "type": 1, "components": buttons }));
     let mentions = json!({ "parse": ["users"] });
@@ -162,6 +169,11 @@ pub async fn create_message(http: &Client, channel: u64, body: &Json) -> Result<
     send_raw(http, Route::CreateMessage { channel_id: channel }, body).await
 }
 
+/// Replaces a message the plugin posted before (its kept reference).
+pub async fn edit_message(http: &Client, channel: u64, message: u64, body: &Json) -> Result<()> {
+    send_raw(http, Route::UpdateMessage { channel_id: channel, message_id: message }, body).await.map(|_| ())
+}
+
 pub async fn interaction_callback(http: &Client, id: u64, token: &str, body: &Json) -> Result<()> {
     send_raw(http, Route::InteractionCallback { interaction_id: id, interaction_token: token }, body).await.map(|_| ())
 }
@@ -217,12 +229,14 @@ mod tests {
     #[test]
     fn embeds_and_buttons() {
         let mut m = msg("embed");
-        m.buttons.push(rrl::eval::OutButton { id: "yes".into(), label: "Yes".into(), style: "success".into() });
+        m.buttons.push(rrl::eval::OutButton { id: "yes".into(), label: "Yes".into(), style: "success".into(), row: None });
+        m.buttons.push(rrl::eval::OutButton { id: "info".into(), label: "Info".into(), style: "secondary".into(), row: Some("r1".into()) });
         m.image = Some("javascript:alert(1)".into());
         let j = message_json("p", &m, 0);
         assert_eq!(j["embeds"][0]["description"], "Bots");
         assert!(j["embeds"][0].get("image").is_none(), "only http(s) pictures");
         assert_eq!(j["components"][0]["components"][0]["custom_id"], "rrl:p:b:yes");
+        assert_eq!(j["components"][0]["components"][1]["custom_id"], "rrl:p:b:info|r1");
         assert_eq!(j["allowed_mentions"]["parse"], json!(["users"]));
     }
 }

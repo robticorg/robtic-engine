@@ -49,6 +49,11 @@ struct Bench {
     member_store: BTreeMap<Id, BTreeMap<String, Json>>,
     server_store: BTreeMap<String, Json>,
     timers: Vec<Timer>,
+    /// `store row.…` values by row id.
+    row_store: BTreeMap<Id, BTreeMap<String, Json>>,
+    /// Messages posted and kept (`send … as`), so a later send edits them; and each kept row's values.
+    posted: Vec<String>,
+    rows: BTreeMap<Id, BTreeMap<String, Value>>,
     /// (when, member, channel) of every pretend message.
     messages: Vec<(f64, Id, Id)>,
     joins: Vec<f64>,
@@ -56,7 +61,7 @@ struct Bench {
 
 impl Bench {
     fn new() -> Self {
-        Bench { now: START, members: BTreeMap::new(), member_store: BTreeMap::new(), server_store: BTreeMap::new(), timers: vec![], messages: vec![], joins: vec![] }
+        Bench { now: START, members: BTreeMap::new(), member_store: BTreeMap::new(), server_store: BTreeMap::new(), timers: vec![], row_store: BTreeMap::new(), posted: vec![], rows: BTreeMap::new(), messages: vec![], joins: vec![] }
     }
 
     fn member_mut(&mut self, id: &str) -> &mut MemberInfo {
@@ -89,6 +94,9 @@ impl World for Bench {
     }
     fn server_store(&self) -> BTreeMap<String, Json> {
         self.server_store.clone()
+    }
+    fn row_store(&self, row: &str) -> BTreeMap<String, Json> {
+        self.row_store.get(row).cloned().unwrap_or_default()
     }
     fn top(&self, key: &str, n: usize) -> Vec<(Id, f64)> {
         let mut rows: Vec<(Id, f64)> = self.member_store.iter().filter_map(|(id, s)| s.get(key).and_then(Json::as_f64).filter(|v| *v > 0.0).map(|v| (id.clone(), v))).collect();
@@ -266,6 +274,10 @@ impl<'a> TestRun<'a> {
                 "row_added" | "row_edited" | "row_removed" => {
                     ev.row.insert(k.clone(), v);
                 }
+                // A button posted for a row: `with` names the row (its first column, like `with name = "Robtic"`).
+                "button" | "select" if !matches!(k.as_str(), "value" | "emoji" | "minutes") => {
+                    ev.row.insert(k.clone(), v);
+                }
                 _ => match k.as_str() {
                     "value" => ev.value = Some(if let Value::Text(s) = v { s } else { String::new() }),
                     "emoji" => ev.emoji = Some(if let Value::Emoji(s) | Value::Text(s) = v { s } else { String::new() }),
@@ -280,6 +292,21 @@ impl<'a> TestRun<'a> {
         if kind.starts_with("row_") {
             ev.member = None;
             ev.channel = None;
+        }
+        // A pretend row's id is its first value, so the same partner is the same row across steps.
+        if !ev.row.is_empty() {
+            let id = format!("row:{}", with.first().map(|(_, e)| crate::testing::expr_text(e)).unwrap_or_default().trim_matches('"'));
+            ev.row.insert(eval::ROW_ID.into(), Value::Text(id.clone()));
+            if kind == "button" || kind == "select" {
+                // A click brings the row as it is kept, plus what `with` said.
+                let mut full = self.bench.rows.get(&id).cloned().unwrap_or_default();
+                full.extend(ev.row.clone());
+                ev.row = full;
+            } else if kind == "row_removed" {
+                self.bench.rows.remove(&id);
+            } else {
+                self.bench.rows.insert(id, ev.row.clone());
+            }
         }
         if kind == "member_join" {
             self.bench.joins.push(self.bench.now);
@@ -307,6 +334,16 @@ impl<'a> TestRun<'a> {
                 }
             }
         }
+        for (id, w) in &out.row_writes {
+            let s = self.bench.row_store.entry(id.clone()).or_default();
+            for (k, v) in &w.set {
+                if v.is_null() {
+                    s.remove(k);
+                } else {
+                    s.insert(k.clone(), v.clone());
+                }
+            }
+        }
         for (k, v) in &out.server_writes {
             if v.is_null() {
                 self.bench.server_store.remove(k);
@@ -317,6 +354,24 @@ impl<'a> TestRun<'a> {
         let now = self.bench.now;
         for e in &out.effects {
             match e {
+                // Kept messages: a new one gets a pretend reference; one that's kept is edited in place.
+                Effect::Send { keep: Some(k), .. } => {
+                    let reference = match &k.existing {
+                        Some(r) if self.bench.posted.contains(r) => r.clone(),
+                        _ => {
+                            let r = format!("channel:test/message:{}", self.bench.posted.len() + 1);
+                            self.bench.posted.push(r.clone());
+                            r
+                        }
+                    };
+                    let store = match k.scope.as_str() {
+                        "row" => self.bench.row_store.entry(k.owner.clone()).or_default(),
+                        "member" => self.bench.member_store.entry(k.owner.clone()).or_default(),
+                        _ => &mut self.bench.server_store,
+                    };
+                    store.insert(k.key.clone(), Json::String(reference));
+                }
+                Effect::DeleteMessage { reference } => self.bench.posted.retain(|r| r != reference),
                 Effect::StartTimer { name, member, after } => {
                     self.bench.timers.retain(|t| !(t.role.is_none() && &t.name == name && &t.member == member));
                     self.bench.timers.push(Timer { due: now + after, name: name.clone(), member: member.clone(), role: None });

@@ -206,6 +206,8 @@ struct EngineWorld<'a> {
     tops: HashMap<String, Vec<(String, f64)>>,
     /// The event member's strikes by name (times), read before the run.
     strikes: HashMap<String, Vec<f64>>,
+    /// The event row's `store row.…` values.
+    row_store: BTreeMap<String, Json>,
 }
 
 fn id(s: &str) -> Option<u64> {
@@ -231,6 +233,9 @@ impl World for EngineWorld<'_> {
     }
     fn server_store(&self) -> BTreeMap<String, Json> {
         self.server_store.clone()
+    }
+    fn row_store(&self, _row: &str) -> BTreeMap<String, Json> {
+        self.row_store.clone()
     }
     fn top(&self, key: &str, n: usize) -> Vec<(String, f64)> {
         self.tops.get(key).map(|t| t.iter().take(n).cloned().collect()).unwrap_or_default()
@@ -441,7 +446,11 @@ async fn run_one(e: &Arc<Engine>, guild: u64, gp: &GuildPlugins, inst: &Installe
         }
         tops.insert(key, rows);
     }
-    let world = EngineWorld { now: now(), guild, server: server_info(&e.cache, guild, &gp.language), members: &members, cache: &e.cache, counters: &e.counters, stores, server_store, tops, strikes };
+    let row_store = match ev.row.get(eval::ROW_ID) {
+        Some(Value::Text(r)) if !r.is_empty() => p.data.row_store(guild, &inst.plugin_id, r).await?,
+        _ => BTreeMap::new(),
+    };
+    let world = EngineWorld { now: now(), guild, server: server_info(&e.cache, guild, &gp.language), members: &members, cache: &e.cache, counters: &e.counters, stores, server_store, tops, strikes, row_store };
     let out = eval::run(&inst.plugin, &inst.settings, &world, ev);
     let entry = json!({
         "at": now(),
@@ -520,10 +529,31 @@ async fn perform(e: &Arc<Engine>, guild: u64, plugin: &str, origin: &Origin, res
             }
             Origin::None => {}
         },
-        Effect::Send { channel, message } => {
-            limited("send")?;
+        Effect::Send { channel, message, keep } => {
             let c = id(channel).ok_or_else(|| anyhow::anyhow!("not a channel"))?;
-            discord::create_message(http, c, &message_json(plugin, message, 0)).await?;
+            let body = message_json(plugin, message, 0);
+            // `send … as row.post`: edit the message kept there; if it's gone, post again and keep the new one.
+            if let Some(k) = keep {
+                if let Some((kc, km)) = k.existing.as_deref().and_then(|r| r.split_once('/')).and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))) {
+                    if discord::edit_message(http, kc, km, &body).await.is_ok() {
+                        return Ok(());
+                    }
+                }
+                limited("send")?;
+                let sent = discord::create_message(http, c, &body).await?;
+                if let Some(mid) = sent["id"].as_str() {
+                    p.data.keep(guild, plugin, &k.scope, &k.owner, &k.key, &format!("{c}/{mid}")).await?;
+                }
+                return Ok(());
+            }
+            limited("send")?;
+            discord::create_message(http, c, &body).await?;
+        }
+        Effect::DeleteMessage { reference } => {
+            if let Some((kc, km)) = reference.split_once('/').and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))) {
+                // Already deleted by hand is fine.
+                let _ = http.delete_message(Id::new(kc), Id::new(km)).await;
+            }
         }
         Effect::Dm { member, message } => {
             limited("dm")?;
@@ -946,10 +976,33 @@ pub async fn on_interaction(e: &Arc<Engine>, i: &Interaction) {
             (inst.plugin_id.clone(), false)
         }
         Some(InteractionData::MessageComponent(c)) => {
-            let Some((plugin, "b", id)) = plugin_custom_id(&c.custom_id) else { return };
+            let Some((plugin, "b", full)) = plugin_custom_id(&c.custom_id) else { return };
+            // `info|<row id>`: a button posted for a table row brings that row, as the settings hold it now.
+            let (button, row_id) = match full.split_once('|') {
+                Some((b, r)) => (b, Some(r.to_string())),
+                None => (full, None),
+            };
+            if let Some(rid) = row_id {
+                let Ok(gp) = e.plugins.data.guild(guild).await else { return };
+                let found = gp.list.iter().filter(|x| x.plugin_id == plugin).flat_map(|x| x.settings.values()).find_map(|v| match v {
+                    Value::Table(rows) => rows.iter().find(|r| matches!(r.get(eval::ROW_ID), Some(Value::Text(x)) if *x == rid)).cloned(),
+                    _ => None,
+                });
+                let mut row = found.unwrap_or_default();
+                row.insert(eval::ROW_ID.into(), Value::Text(rid));
+                // The row's members, with their names (a representative may have left: then just their id).
+                for v in row.values() {
+                    if let Some(u) = match v { Value::Member(m) => id(m), _ => None } {
+                        if let Some(mi) = fetch_member(e, guild, u).await {
+                            members.insert(u.to_string(), mi);
+                        }
+                    }
+                }
+                ev.row = row;
+            }
             ev.kind = if c.component_type == ComponentType::Button { "button" } else { "select" }.into();
-            ev.name = Some(id.to_string());
-            ev.value = c.values.first().cloned().or_else(|| Some(id.to_string()));
+            ev.name = Some(button.to_string());
+            ev.value = c.values.first().cloned().or_else(|| Some(button.to_string()));
             if let Some(m) = &i.message {
                 ev.message = Some(MessageInfo { id: m.id.get().to_string(), content: m.content.clone(), ..Default::default() });
             }
@@ -1181,18 +1234,18 @@ fn row_id(row: &BTreeMap<String, Value>) -> String {
 }
 
 /// What changed in a table since the engine last looked: added, edited, removed (the removed ones as they were).
-pub fn diff_rows(seen: &BTreeMap<String, Json>, now: &BTreeMap<String, Json>) -> Vec<(&'static str, Json)> {
+pub fn diff_rows(seen: &BTreeMap<String, Json>, now: &BTreeMap<String, Json>) -> Vec<(&'static str, String, Json)> {
     let mut out = vec![];
     for (id, row) in now {
         match seen.get(id) {
-            None => out.push(("row_added", row.clone())),
-            Some(before) if before != row => out.push(("row_edited", row.clone())),
+            None => out.push(("row_added", id.clone(), row.clone())),
+            Some(before) if before != row => out.push(("row_edited", id.clone(), row.clone())),
             _ => {}
         }
     }
     for (id, row) in seen {
         if !now.contains_key(id) {
-            out.push(("row_removed", row.clone()));
+            out.push(("row_removed", id.clone(), row.clone()));
         }
     }
     out
@@ -1227,8 +1280,8 @@ async fn sync_rows(e: &Arc<Engine>, guild: u64) {
                 }
             }
             let Some(seen) = seen else { continue };
-            for (kind, row) in diff_rows(&seen, &now_rows) {
-                let mut values = BTreeMap::new();
+            for (kind, rid, row) in diff_rows(&seen, &now_rows) {
+                let mut values = BTreeMap::from([(eval::ROW_ID.to_string(), Value::Text(rid))]);
                 let mut members = HashMap::new();
                 for c in &input.columns {
                     let v = Value::from_json(&row[&c.name], &c.ty);
@@ -1316,7 +1369,7 @@ mod tests {
         let j = |v: &str| serde_json::from_str::<Json>(v).unwrap();
         let seen = BTreeMap::from([("a".to_string(), j(r#"{"name":"A"}"#)), ("b".to_string(), j(r#"{"name":"B"}"#))]);
         let now = BTreeMap::from([("a".to_string(), j(r#"{"name":"A2"}"#)), ("c".to_string(), j(r#"{"name":"C"}"#))]);
-        let kinds: Vec<(&str, String)> = diff_rows(&seen, &now).into_iter().map(|(k, r)| (k, r["name"].as_str().unwrap().to_string())).collect();
+        let kinds: Vec<(&str, String)> = diff_rows(&seen, &now).into_iter().map(|(k, _, r)| (k, r["name"].as_str().unwrap().to_string())).collect();
         assert_eq!(kinds, vec![("row_edited", "A2".into()), ("row_added", "C".into()), ("row_removed", "B".into())]);
         assert!(diff_rows(&now, &now).is_empty());
     }
