@@ -1,6 +1,6 @@
 [package]
 name = "robtic-engine"
-description = "Robtic Engine: AutoMod service with its own Discord gateway connection (System bot token)"
+description = "Robtic Engine: AutoMod and Robtic Rules plugins, with its own Discord gateway connection (System bot token)"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 robtic-rules = { path = "../rules" }
 robtic-automod = { path = "../automod" }
+robtic-rrl = { path = "../rrl" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

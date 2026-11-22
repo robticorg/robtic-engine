@@ -11,6 +11,7 @@ mod api;
 mod config;
 mod counters;
 mod planner;
+mod plugins;
 mod process;
 mod secure_config;
 mod store;
@@ -37,6 +38,9 @@ const EVENTS: EventTypeFlags = EventTypeFlags::READY
     .union(EventTypeFlags::MESSAGE_UPDATE)
     .union(EventTypeFlags::MEMBER_ADD)
     .union(EventTypeFlags::MEMBER_UPDATE);
+
+/// Also needed once plugins run.
+const PLUGIN_EVENTS: EventTypeFlags = EventTypeFlags::MEMBER_REMOVE.union(EventTypeFlags::INTERACTION_CREATE).union(EventTypeFlags::REACTION_ADD).union(EventTypeFlags::REACTION_REMOVE);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -68,9 +72,33 @@ async fn main() -> Result<()> {
         None => None,
     };
 
+    let plugin_mode = plugins::Mode::from_env();
+    tracing::info!(mode = ?plugin_mode, "Robtic Rules plugins");
+    let plugins = plugins::Plugins::new(plugin_mode, db.clone(), redis.clone());
+
     let http = Arc::new(Client::new(cfg.discord_token.clone()));
     let cache = Arc::new(DefaultInMemoryCache::builder().resource_types(ResourceType::GUILD | ResourceType::ROLE | ResourceType::CHANNEL).build());
-    let engine = Arc::new(process::Engine::new(http.clone(), cache.clone(), store::Store::new(db), counters::Counters::new(redis), cfg.dry_run));
+    let engine = Arc::new(process::Engine::new(http.clone(), cache.clone(), store::Store::new(db), counters::Counters::new(redis), plugins, cfg.dry_run));
+
+    if plugin_mode != plugins::Mode::Off {
+        // Who the engine is (its own messages never start plugins) and its application (commands, follow-ups).
+        match http.current_user_application().await {
+            Ok(r) => match r.model().await {
+                Ok(app) => {
+                    let _ = engine.plugins.app_id.set(app.id.get());
+                }
+                Err(e) => tracing::warn!("reading the application failed: {e}"),
+            },
+            Err(e) => tracing::warn!("reading the application failed: {e}"),
+        }
+        if let Ok(r) = http.current_user().await {
+            if let Ok(me) = r.model().await {
+                let _ = engine.plugins.bot_id.set(me.id.get());
+            }
+        }
+        tokio::spawn(plugins::timer_loop(engine.clone()));
+        tokio::spawn(plugins::command_sync_loop(engine.clone()));
+    }
 
     // Discord's own AutoMod rules (spam, mention spam, word presets) for the templates that ask for them.
     tokio::spawn(planner::run(engine.clone()));
@@ -86,12 +114,16 @@ async fn main() -> Result<()> {
     });
 
     // Gateway: as many shards as Discord recommends for this token.
-    let intents = Intents::GUILDS | Intents::GUILD_MESSAGES | Intents::MESSAGE_CONTENT | Intents::GUILD_MEMBERS;
+    let mut intents = Intents::GUILDS | Intents::GUILD_MESSAGES | Intents::MESSAGE_CONTENT | Intents::GUILD_MEMBERS;
+    let events = if plugin_mode == plugins::Mode::Off { EVENTS } else { EVENTS.union(PLUGIN_EVENTS) };
+    if plugin_mode != plugins::Mode::Off {
+        intents |= Intents::GUILD_MESSAGE_REACTIONS;
+    }
     let shards: Vec<Shard> = create_recommended(&http, GatewayConfig::new(cfg.discord_token.clone(), intents), |_, b| b.build()).await?.collect();
     let mut tasks = Vec::new();
     let senders: Vec<_> = shards.iter().map(|s| s.sender()).collect();
     for shard in shards {
-        tasks.push(tokio::spawn(run_shard(shard, engine.clone(), cache.clone())));
+        tasks.push(tokio::spawn(run_shard(shard, engine.clone(), cache.clone(), events)));
     }
 
     tokio::signal::ctrl_c().await.ok();
@@ -105,9 +137,10 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn run_shard(mut shard: Shard, engine: Arc<process::Engine>, cache: Arc<DefaultInMemoryCache>) {
+async fn run_shard(mut shard: Shard, engine: Arc<process::Engine>, cache: Arc<DefaultInMemoryCache>, events: EventTypeFlags) {
     let id = shard.id().number();
-    while let Some(item) = shard.next_event(EVENTS).await {
+    let plugins_on = engine.plugins.mode != plugins::Mode::Off;
+    while let Some(item) = shard.next_event(events).await {
         let event = match item {
             Ok(e) => e,
             Err(e) => {
@@ -123,20 +156,56 @@ async fn run_shard(mut shard: Shard, engine: Arc<process::Engine>, cache: Arc<De
             }
             Event::MessageCreate(m) => {
                 let engine = engine.clone();
-                tokio::spawn(async move { engine.on_message(&m.0, When::Message).await });
+                tokio::spawn(async move {
+                    engine.on_message(&m.0, When::Message).await;
+                    if plugins_on {
+                        plugins::on_message(&engine, &m.0, false).await;
+                    }
+                });
             }
             // An edit is checked like a new message (so a bad word can't be edited in), without counting as one.
             Event::MessageUpdate(m) => {
                 let engine = engine.clone();
-                tokio::spawn(async move { engine.on_message(&m.0, When::MessageEdit).await });
+                tokio::spawn(async move {
+                    engine.on_message(&m.0, When::MessageEdit).await;
+                    if plugins_on {
+                        plugins::on_message(&engine, &m.0, true).await;
+                    }
+                });
             }
             Event::MemberUpdate(m) => {
                 let engine = engine.clone();
-                tokio::spawn(async move { engine.on_member_update(&m).await });
+                tokio::spawn(async move {
+                    engine.on_member_update(&m).await;
+                    if plugins_on {
+                        plugins::on_member_update(&engine, &m).await;
+                    }
+                });
             }
             Event::MemberAdd(m) => {
                 let engine = engine.clone();
-                tokio::spawn(async move { engine.on_member_join(&m).await });
+                tokio::spawn(async move {
+                    engine.on_member_join(&m).await;
+                    if plugins_on {
+                        plugins::on_member_add(&engine, &m).await;
+                    }
+                });
+            }
+            Event::MemberRemove(m) if plugins_on => {
+                let engine = engine.clone();
+                tokio::spawn(async move { plugins::on_member_remove(&engine, &m).await });
+            }
+            Event::InteractionCreate(i) if plugins_on => {
+                let engine = engine.clone();
+                tokio::spawn(async move { plugins::on_interaction(&engine, &i.0).await });
+            }
+            Event::ReactionAdd(r) if plugins_on => {
+                let engine = engine.clone();
+                tokio::spawn(async move { plugins::on_reaction(&engine, &r.0, true).await });
+            }
+            Event::ReactionRemove(r) if plugins_on => {
+                let engine = engine.clone();
+                tokio::spawn(async move { plugins::on_reaction(&engine, &r.0, false).await });
             }
             Event::GatewayClose(frame) => {
                 engine.connected.store(false, Ordering::Relaxed);

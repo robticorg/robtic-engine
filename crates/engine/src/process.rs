@@ -28,6 +28,7 @@ pub struct Engine {
     pub cache: Arc<DefaultInMemoryCache>,
     pub store: Store,
     pub counters: Counters,
+    pub plugins: crate::plugins::Plugins,
     pub dry_run: bool,
     pub connected: AtomicBool,
     pub events: AtomicU64,
@@ -142,8 +143,8 @@ fn merge(verdicts: &[Verdict]) -> Vec<Planned> {
 }
 
 impl Engine {
-    pub fn new(http: Arc<Client>, cache: Arc<DefaultInMemoryCache>, store: Store, counters: Counters, dry_run: bool) -> Self {
-        Self { http, cache, store, counters, dry_run, connected: AtomicBool::new(false), events: AtomicU64::new(0), actions: AtomicU64::new(0), punished: Mutex::new(HashMap::new()), names_seen: Mutex::new(HashMap::new()) }
+    pub fn new(http: Arc<Client>, cache: Arc<DefaultInMemoryCache>, store: Store, counters: Counters, plugins: crate::plugins::Plugins, dry_run: bool) -> Self {
+        Self { http, cache, store, counters, plugins, dry_run, connected: AtomicBool::new(false), events: AtomicU64::new(0), actions: AtomicU64::new(0), punished: Mutex::new(HashMap::new()), names_seen: Mutex::new(HashMap::new()) }
     }
 
     /// False when this template already punished too many members this minute (and remembers this one otherwise).

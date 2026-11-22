@@ -1,0 +1,943 @@
+//! Robtic Rules plugins on the engine (Documents/plugins.md §5, robtic_rules.md §21).
+//!
+//! ```text
+//! gateway event ─► EventData ─► each installed plugin with a rule for it ─► rrl::eval::run ─► Outcome
+//!                                 (its settings, its stored values)            │
+//!                     storage (pluginstore) ◄─ writes ──────────────────────────┤
+//!                     Discord / timers / queues ◄─ effects, in order ───────────┘
+//! ```
+//!
+//! `ENGINE_PLUGINS` = `off` (default: nothing runs), `dry` (runs and logs what it would do, changes nothing) or `on`.
+//! Interactions are answered here directly: the engine shares the System bot's token, and the bot ignores commands it
+//! doesn't know and components without a handler. Only guild commands of installed plugins and components whose id
+//! starts with `rrl:` are taken.
+
+pub mod data;
+pub mod discord;
+pub mod timers;
+
+use crate::counters::{now, Counters};
+use crate::process::Engine;
+use data::{GuildPlugins, Installed};
+use discord::{message_json, EPHEMERAL};
+use redis::aio::MultiplexedConnection;
+use redis::AsyncCommands;
+use rrl::ast::{Expr, ExprKind, Message as RrlMessage, Plugin, Stmt, TextPart};
+use rrl::eval::{self, ChannelInfo, Counter, Effect, EventData, MemberInfo, MessageInfo, ServerInfo, Value, World};
+use serde_json::{json, Value as Json};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
+use timers::{Due, Timers};
+use twilight_cache_inmemory::DefaultInMemoryCache;
+use twilight_http::request::channel::reaction::RequestReactionType;
+use twilight_model::application::interaction::application_command::CommandOptionValue;
+use twilight_model::application::interaction::{Interaction, InteractionData};
+use twilight_model::channel::message::component::ComponentType;
+use twilight_model::channel::message::EmojiReactionType;
+use twilight_model::channel::Message;
+use twilight_model::gateway::payload::incoming::{MemberAdd, MemberRemove, MemberUpdate};
+use twilight_model::gateway::GatewayReaction;
+use twilight_model::guild::Permissions;
+use twilight_model::id::marker::RoleMarker;
+use twilight_model::id::Id;
+use twilight_model::user::User;
+use twilight_model::util::Timestamp;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Off,
+    Dry,
+    On,
+}
+
+impl Mode {
+    pub fn from_env() -> Mode {
+        match std::env::var("ENGINE_PLUGINS").unwrap_or_default().trim().to_lowercase().as_str() {
+            "on" | "1" | "true" => Mode::On,
+            "dry" | "dry-run" => Mode::Dry,
+            _ => Mode::Off,
+        }
+    }
+}
+
+/// Per-minute limits per plugin and server (robtic_rules.md §24).
+const LIMITS: [(&str, usize); 3] = [("send", 20), ("dm", 5), ("role", 30)];
+
+#[derive(Clone, Copy)]
+struct Seen {
+    booster: bool,
+    timed_out: bool,
+}
+
+pub struct Plugins {
+    pub mode: Mode,
+    pub data: data::Data,
+    pub timers: Timers,
+    redis: Option<MultiplexedConnection>,
+    pub app_id: OnceLock<u64>,
+    pub bot_id: OnceLock<u64>,
+    /// Last boost / timeout state per member, so member updates can tell `boost` and `was_timed_out`.
+    seen: Mutex<HashMap<(u64, u64), Seen>>,
+    used: Mutex<HashMap<String, Vec<f64>>>,
+}
+
+impl Plugins {
+    pub fn new(mode: Mode, db: mongodb::Database, redis: Option<MultiplexedConnection>) -> Self {
+        Self { mode, data: data::Data::new(db), timers: Timers::new(redis.clone()), redis, app_id: OnceLock::new(), bot_id: OnceLock::new(), seen: Mutex::new(HashMap::new()), used: Mutex::new(HashMap::new()) }
+    }
+
+    fn within_limit(&self, guild: u64, plugin: &str, kind: &str) -> bool {
+        let Some((_, max)) = LIMITS.iter().find(|(k, _)| *k == kind) else { return true };
+        let t = now();
+        let mut used = self.used.lock().unwrap();
+        if used.len() > 50_000 {
+            used.retain(|_, q| q.last().is_some_and(|x| t - x < 60.0));
+        }
+        let q = used.entry(format!("{guild}:{plugin}:{kind}")).or_default();
+        q.retain(|x| t - x < 60.0);
+        if q.len() >= *max {
+            return false;
+        }
+        q.push(t);
+        true
+    }
+
+    async fn run_log(&self, guild: u64, plugin: &str, entry: Json) {
+        let Some(mut r) = self.redis.clone() else { return };
+        let key = format!("robtic:plugins:log:{guild}:{plugin}");
+        let _: Result<(), _> = r.lpush(&key, entry.to_string()).await;
+        let _: Result<(), _> = r.ltrim(&key, 0, 199).await;
+        let _: Result<(), _> = r.expire(&key, 30 * 86_400).await;
+    }
+}
+
+// ── members ───────────────────────────────────────────────────────────────────────────────────────
+
+fn secs(t: Option<Timestamp>) -> Option<f64> {
+    t.map(|t| t.as_secs() as f64)
+}
+
+fn created_at(user: u64) -> f64 {
+    ((user >> 22) + 1_420_070_400_000) as f64 / 1000.0
+}
+
+struct Raw<'a> {
+    user: &'a User,
+    nick: Option<&'a str>,
+    roles: &'a [Id<RoleMarker>],
+    joined: Option<Timestamp>,
+    premium: Option<Timestamp>,
+    timeout: Option<Timestamp>,
+    perms: Option<Permissions>,
+}
+
+fn member_info(cache: &DefaultInMemoryCache, guild: u64, m: Raw<'_>) -> MemberInfo {
+    let owner = cache.guild(Id::new(guild)).is_some_and(|g| g.owner_id() == m.user.id);
+    let admin_role = m.roles.iter().any(|r| cache.role(*r).is_some_and(|x| x.permissions.contains(Permissions::ADMINISTRATOR)));
+    let t = now();
+    MemberInfo {
+        id: m.user.id.get().to_string(),
+        name: m.nick.map(str::to_string).or_else(|| m.user.global_name.clone()).unwrap_or_else(|| m.user.name.clone()),
+        is_bot: m.user.bot,
+        is_admin: owner || admin_role || m.perms.is_some_and(|p| p.contains(Permissions::ADMINISTRATOR)),
+        is_booster: m.premium.is_some(),
+        timed_out: secs(m.timeout).is_some_and(|u| u > t),
+        was_timed_out: false,
+        tag: String::new(),
+        tag_before: String::new(),
+        created_at: created_at(m.user.id.get()),
+        joined_at: secs(m.joined).unwrap_or(t),
+        roles: m.roles.iter().map(|r| r.get().to_string()).collect(),
+        level: 0.0,
+        warnings: 0.0,
+    }
+}
+
+fn bare_member(user: &User) -> MemberInfo {
+    MemberInfo { id: user.id.get().to_string(), name: user.global_name.clone().unwrap_or_else(|| user.name.clone()), is_bot: user.bot, created_at: created_at(user.id.get()), joined_at: now(), ..Default::default() }
+}
+
+async fn fetch_member(e: &Engine, guild: u64, user: u64) -> Option<MemberInfo> {
+    let m = e.http.guild_member(Id::new(guild), Id::new(user)).await.ok()?.model().await.ok()?;
+    Some(member_info(&e.cache, guild, Raw { user: &m.user, nick: m.nick.as_deref(), roles: &m.roles, joined: m.joined_at, premium: m.premium_since, timeout: m.communication_disabled_until, perms: None }))
+}
+
+// ── the world a run reads ─────────────────────────────────────────────────────────────────────────
+
+struct EngineWorld<'a> {
+    now: f64,
+    guild: u64,
+    server: ServerInfo,
+    members: &'a HashMap<String, MemberInfo>,
+    cache: &'a DefaultInMemoryCache,
+    counters: &'a Counters,
+    stores: HashMap<String, BTreeMap<String, Json>>,
+    server_store: BTreeMap<String, Json>,
+    tops: HashMap<String, Vec<(String, f64)>>,
+}
+
+fn id(s: &str) -> Option<u64> {
+    s.parse().ok().filter(|v| *v > 0)
+}
+
+impl World for EngineWorld<'_> {
+    fn now(&self) -> f64 {
+        self.now
+    }
+    fn server(&self) -> ServerInfo {
+        self.server.clone()
+    }
+    fn member(&self, id: &str) -> Option<MemberInfo> {
+        self.members.get(id).cloned()
+    }
+    fn channel(&self, cid: &str) -> Option<ChannelInfo> {
+        let c = self.cache.channel(Id::new(id(cid)?))?;
+        Some(ChannelInfo { id: cid.to_string(), name: c.name.clone().unwrap_or_default(), is_nsfw: c.nsfw.unwrap_or(false) })
+    }
+    fn member_store(&self, id: &str) -> BTreeMap<String, Json> {
+        self.stores.get(id).cloned().unwrap_or_default()
+    }
+    fn server_store(&self) -> BTreeMap<String, Json> {
+        self.server_store.clone()
+    }
+    fn top(&self, key: &str, n: usize) -> Vec<(String, f64)> {
+        self.tops.get(key).map(|t| t.iter().take(n).cloned().collect()).unwrap_or_default()
+    }
+    fn count(&self, c: Counter<'_>) -> f64 {
+        match c {
+            Counter::MemberMessages { member, secs } => id(member).map(|m| self.counters.member_messages(self.guild, m, secs)).unwrap_or(0.0),
+            Counter::ChannelMessages { channel, secs } => id(channel).map(|c| self.counters.channel_messages(c, secs)).unwrap_or(0.0),
+            Counter::ServerJoins { secs } => self.counters.joins(self.guild, secs),
+            // Plugin strikes are counted with AutoMod's once plugins can read them before a run (not yet).
+            Counter::Strikes { .. } => 0.0,
+        }
+    }
+}
+
+fn server_info(cache: &DefaultInMemoryCache, guild: u64, language: &str) -> ServerInfo {
+    let mut s = ServerInfo { id: guild.to_string(), language: language.to_string(), ..Default::default() };
+    if let Some(g) = cache.guild(Id::new(guild)) {
+        s.name = g.name().to_string();
+        s.member_count = g.member_count().unwrap_or(0) as f64;
+        s.boosts = g.premium_subscription_count().unwrap_or(0) as f64;
+        s.boost_level = u8::from(g.premium_tier()) as f64;
+    }
+    s
+}
+
+/// The stored numbers ranked by `top(…)` in the rules this event runs.
+fn top_keys(p: &Plugin, ev: &EventData) -> Vec<String> {
+    let mut keys = vec![];
+    for r in p.rules.iter().filter(|r| rule_matches(r, ev)) {
+        walk_stmts(&r.then, &mut |e| {
+            if let ExprKind::Top { field, .. } = &e.kind {
+                if let ExprKind::Field { name, .. } = &field.kind {
+                    if !keys.contains(name) {
+                        keys.push(name.clone());
+                    }
+                }
+            }
+        });
+    }
+    keys
+}
+
+fn rule_matches(r: &rrl::ast::Rule, ev: &EventData) -> bool {
+    r.when.kind == ev.kind && (r.when.arg.is_none() || r.when.arg == ev.name)
+}
+
+fn walk_stmts(list: &[Stmt], f: &mut dyn FnMut(&Expr)) {
+    for s in list {
+        match s {
+            Stmt::Let { value, .. } => walk(value, f),
+            Stmt::Set { target, value, .. } => {
+                walk(target, f);
+                walk(value, f);
+            }
+            Stmt::Clear { target, .. } => walk(target, f),
+            Stmt::If { cond, then, otherwise, .. } => {
+                walk(cond, f);
+                walk_stmts(then, f);
+                walk_stmts(otherwise, f);
+            }
+            Stmt::Action(a) => {
+                for e in [&a.value, &a.extra, &a.target, &a.duration].into_iter().flatten() {
+                    walk(e, f);
+                }
+                match &a.message {
+                    Some(RrlMessage::Text { text }) => walk(text, f),
+                    Some(RrlMessage::Embed { fields }) | Some(RrlMessage::Components { fields }) => fields.iter().for_each(|x| walk(&x.value, f)),
+                    None => {}
+                }
+            }
+        }
+    }
+}
+
+fn walk(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+    f(e);
+    match &e.kind {
+        ExprKind::Text { parts } => parts.iter().for_each(|p| {
+            if let TextPart::Expr { e } = p {
+                walk(e, f)
+            }
+        }),
+        ExprKind::Bilingual { en, ar } => {
+            walk(en, f);
+            walk(ar, f);
+        }
+        ExprKind::Field { base, .. } => walk(base, f),
+        ExprKind::Call { func, args } => {
+            walk(func, f);
+            args.iter().for_each(|a| walk(a, f));
+        }
+        ExprKind::List { items } => items.iter().for_each(|a| walk(a, f)),
+        ExprKind::Neg { expr } | ExprKind::Not { expr } | ExprKind::Group { expr } => walk(expr, f),
+        ExprKind::Binary { left, right, .. } => {
+            walk(left, f);
+            walk(right, f);
+        }
+        ExprKind::IfElse { cond, then, otherwise } => {
+            walk(cond, f);
+            walk(then, f);
+            walk(otherwise, f);
+        }
+        _ => {}
+    }
+}
+
+// ── running ───────────────────────────────────────────────────────────────────────────────────────
+
+/// Where the event came from: what `reply`, `react` and `delete` act on.
+#[derive(Clone)]
+pub enum Origin {
+    None,
+    Message { channel: u64, message: u64 },
+    Interaction { id: u64, token: String, component: bool },
+}
+
+#[derive(Default)]
+struct Responder {
+    answered: bool,
+}
+
+/// Runs every installed plugin (or only `only`) that has a rule for this event.
+pub async fn dispatch(e: &Arc<Engine>, guild: u64, ev: EventData, members: HashMap<String, MemberInfo>, origin: Origin, only: Option<String>) {
+    let p = &e.plugins;
+    if p.mode == Mode::Off {
+        return;
+    }
+    let gp = match p.data.guild(guild).await {
+        Ok(g) => g,
+        Err(err) => return tracing::warn!(guild, "loading plugins failed: {err}"),
+    };
+    let mut responder = Responder::default();
+    for inst in gp.list.iter().filter(|i| only.as_deref().is_none_or(|o| o == i.plugin_id)) {
+        if !inst.plugin.rules.iter().any(|r| rule_matches(r, &ev)) {
+            continue;
+        }
+        if let Err(err) = run_one(e, guild, &gp, inst, &ev, &members, &origin, &mut responder).await {
+            tracing::warn!(guild, plugin = %inst.plugin_id, event = %ev.kind, "plugin run failed: {err}");
+        }
+    }
+    // Discord needs an answer to every interaction.
+    if let (Origin::Interaction { id, token, component }, false, Mode::On) = (&origin, responder.answered, p.mode) {
+        let body = if *component { json!({ "type": 6 }) } else { json!({ "type": 4, "data": { "content": "✅", "flags": EPHEMERAL } }) };
+        let _ = discord::interaction_callback(&e.http, *id, token, &body).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_one(e: &Arc<Engine>, guild: u64, gp: &GuildPlugins, inst: &Installed, ev: &EventData, members: &HashMap<String, MemberInfo>, origin: &Origin, responder: &mut Responder) -> anyhow::Result<()> {
+    let p = &e.plugins;
+    let ids: Vec<String> = members.keys().cloned().chain(ev.member.clone()).collect();
+    let stores = p.data.member_stores(guild, &inst.plugin_id, &ids).await?;
+    let server_store = p.data.server_store(guild, &inst.plugin_id).await?;
+    let mut tops = HashMap::new();
+    let mut members = members.clone();
+    for key in top_keys(&inst.plugin, ev) {
+        let rows = p.data.top(guild, &inst.plugin_id, &key, 25).await?;
+        for (m, _) in &rows {
+            // A name for the line without asking Discord 25 times: a mention shows as their name.
+            members.entry(m.clone()).or_insert_with(|| MemberInfo { id: m.clone(), name: format!("<@{m}>"), ..Default::default() });
+        }
+        tops.insert(key, rows);
+    }
+    let world = EngineWorld { now: now(), guild, server: server_info(&e.cache, guild, &gp.language), members: &members, cache: &e.cache, counters: &e.counters, stores, server_store, tops };
+    let out = eval::run(&inst.plugin, &inst.settings, &world, ev);
+    let entry = json!({
+        "at": now(),
+        "version": inst.version,
+        "event": ev.kind,
+        "name": ev.name,
+        "member": ev.member,
+        "dryRun": p.mode == Mode::Dry,
+        "log": out.log,
+        "effects": out.effects.iter().map(|x| x.test_word()).collect::<Vec<_>>(),
+        "steps": out.steps,
+    });
+    if p.mode == Mode::Dry {
+        tracing::info!(guild, plugin = %inst.plugin_id, event = %ev.kind, effects = ?out.effects, writes = ?(&out.member_writes, &out.server_writes), "DRY RUN — plugin would act");
+        p.run_log(guild, &inst.plugin_id, entry).await;
+        return Ok(());
+    }
+    p.data.write(guild, &inst.plugin_id, &out).await?;
+    let mut errors = vec![];
+    for fx in &out.effects {
+        if let Err(err) = perform(e, guild, &inst.plugin_id, origin, responder, fx).await {
+            errors.push(format!("{}: {err}", fx.test_word()));
+        }
+    }
+    let mut entry = entry;
+    if !errors.is_empty() {
+        entry["errors"] = json!(errors);
+    }
+    p.run_log(guild, &inst.plugin_id, entry).await;
+    if !out.effects.is_empty() {
+        e.actions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Roles a plugin may give or take: known, not managed by an integration, not @everyone, no Administrator.
+fn safe_role(e: &Engine, guild: u64, role: u64) -> bool {
+    role != guild && e.cache.role(Id::new(role)).is_some_and(|r| !r.managed && !r.permissions.contains(Permissions::ADMINISTRATOR))
+}
+
+async fn perform(e: &Arc<Engine>, guild: u64, plugin: &str, origin: &Origin, responder: &mut Responder, fx: &Effect) -> anyhow::Result<()> {
+    let p = &e.plugins;
+    let http = &e.http;
+    let limited = |kind: &str| -> anyhow::Result<()> {
+        if p.within_limit(guild, plugin, kind) {
+            Ok(())
+        } else {
+            anyhow::bail!("over the per-minute limit, skipped")
+        }
+    };
+    match fx {
+        Effect::Reply { message, private, delete_after } => match origin {
+            Origin::Interaction { id, token, .. } => {
+                let body = message_json(plugin, message, if *private { EPHEMERAL } else { 0 });
+                if responder.answered {
+                    let app = *p.app_id.get().ok_or_else(|| anyhow::anyhow!("application id not known yet"))?;
+                    discord::followup(http, app, token, &body).await?;
+                } else {
+                    discord::interaction_callback(http, *id, token, &json!({ "type": 4, "data": body })).await?;
+                    responder.answered = true;
+                }
+            }
+            Origin::Message { channel, message: mid } => {
+                limited("send")?;
+                let mut body = message_json(plugin, message, 0);
+                body["message_reference"] = json!({ "message_id": mid.to_string(), "fail_if_not_exists": false });
+                let sent = discord::create_message(http, *channel, &body).await?;
+                if let (Some(s), Some(sid)) = (delete_after, sent["id"].as_str().and_then(|x| x.parse::<u64>().ok())) {
+                    let http = e.http.clone();
+                    let (channel, s) = (*channel, s.clamp(1.0, 3600.0) as u64);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(s)).await;
+                        let _ = http.delete_message(Id::new(channel), Id::new(sid)).await;
+                    });
+                }
+            }
+            Origin::None => {}
+        },
+        Effect::Send { channel, message } => {
+            limited("send")?;
+            let c = id(channel).ok_or_else(|| anyhow::anyhow!("not a channel"))?;
+            discord::create_message(http, c, &message_json(plugin, message, 0)).await?;
+        }
+        Effect::Dm { member, message } => {
+            limited("dm")?;
+            let u = id(member).ok_or_else(|| anyhow::anyhow!("not a member"))?;
+            // Closed DMs are normal: skipped, as the language says.
+            let _ = discord::dm(http, u, &message_json(plugin, message, 0)).await;
+        }
+        Effect::React { emoji } => {
+            if let Origin::Message { channel, message } = origin {
+                let r = RequestReactionType::Unicode { name: emoji };
+                http.create_reaction(Id::new(*channel), Id::new(*message), &r).await?;
+            }
+        }
+        Effect::GiveRole { member, role, for_secs } => {
+            let (u, r) = (id(member).ok_or_else(|| anyhow::anyhow!("not a member"))?, id(role).ok_or_else(|| anyhow::anyhow!("not a role"))?);
+            anyhow::ensure!(safe_role(e, guild, r), "the role {r} can't be given by a plugin");
+            limited("role")?;
+            http.add_guild_member_role(Id::new(guild), Id::new(u), Id::new(r)).await?;
+            if let Some(s) = for_secs {
+                p.timers.start(&Due::Role { guild, member: u, role: r }, now() + s).await;
+            }
+        }
+        Effect::TakeRole { member, role } => {
+            let (u, r) = (id(member).ok_or_else(|| anyhow::anyhow!("not a member"))?, id(role).ok_or_else(|| anyhow::anyhow!("not a role"))?);
+            anyhow::ensure!(safe_role(e, guild, r), "the role {r} can't be taken by a plugin");
+            limited("role")?;
+            http.remove_guild_member_role(Id::new(guild), Id::new(u), Id::new(r)).await?;
+        }
+        Effect::GivePoints { member, amount, reason } | Effect::GiveRc { member, amount, reason } => {
+            // The System bot gives them (its daily caps apply) when it drains this queue.
+            let kind = if matches!(fx, Effect::GivePoints { .. }) { "points" } else { "rc" };
+            let record = json!({ "guildId": guild.to_string(), "userId": member, "kind": kind, "amount": amount, "reason": reason, "pluginId": plugin, "at": now() });
+            if let Some(mut r) = p.redis.clone() {
+                r.lpush::<_, _, ()>("robtic:plugins:points", record.to_string()).await?;
+            }
+        }
+        Effect::StartTimer { name, member, after } => {
+            let u = id(member).ok_or_else(|| anyhow::anyhow!("not a member"))?;
+            anyhow::ensure!(p.timers.available(), "timers need Redis");
+            p.timers.start(&Due::Timer { guild, plugin: plugin.to_string(), member: u, name: name.clone() }, now() + after).await;
+        }
+        Effect::StopTimer { name, member } => {
+            let u = id(member).ok_or_else(|| anyhow::anyhow!("not a member"))?;
+            p.timers.stop(&Due::Timer { guild, plugin: plugin.to_string(), member: u, name: name.clone() }).await;
+        }
+        Effect::ShowForm { id: form, title, fields } => {
+            if let (Origin::Interaction { id, token, .. }, false) = (origin, responder.answered) {
+                discord::interaction_callback(http, *id, token, &discord::modal_json(plugin, form, title, fields)).await?;
+                responder.answered = true;
+            }
+        }
+        Effect::Delete => {
+            if let Origin::Message { channel, message } = origin {
+                http.delete_message(Id::new(*channel), Id::new(*message)).await?;
+            }
+        }
+        Effect::Warn { member, reason } | Effect::Jail { member, reason } => {
+            let kind = if matches!(fx, Effect::Warn { .. }) { "warn" } else { "jail" };
+            queue_moderation(e, guild, plugin, member, kind, 0.0, reason.as_deref()).await;
+        }
+        Effect::Mute { member, secs, reason } => queue_moderation(e, guild, plugin, member, "mute", *secs, reason.as_deref()).await,
+        Effect::Timeout { member, secs, reason } => {
+            let u = id(member).ok_or_else(|| anyhow::anyhow!("not a member"))?;
+            let until = Timestamp::from_secs(now() as i64 + secs.min(2_419_200.0) as i64).ok();
+            http.update_guild_member(Id::new(guild), Id::new(u)).communication_disabled_until(until).await?;
+            queue_moderation(e, guild, plugin, member, "timeout", *secs, reason.as_deref()).await;
+        }
+        Effect::Strike { member, name } => {
+            if let Some(u) = id(member) {
+                e.counters.add_strike(guild, u, name).await;
+            }
+        }
+        Effect::Slowmode { channel, delay, for_secs } => {
+            let c = id(channel).ok_or_else(|| anyhow::anyhow!("not a channel"))?;
+            http.update_channel(Id::new(c)).rate_limit_per_user(*delay as u16).await?;
+            let http = e.http.clone();
+            let s = for_secs.clamp(10.0, 86_400.0) as u64;
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(s)).await;
+                let _ = http.update_channel(Id::new(c)).rate_limit_per_user(0).await;
+            });
+        }
+        // Shown in the run log; locking channels and staff alerts from plugins come later.
+        Effect::Lock { .. } | Effect::Alert { .. } => {}
+    }
+    Ok(())
+}
+
+async fn queue_moderation(e: &Engine, guild: u64, plugin: &str, member: &str, kind: &str, secs: f64, reason: Option<&str>) {
+    let record = json!({ "guildId": guild.to_string(), "userId": member, "type": kind, "seconds": secs as u64, "reason": reason.unwrap_or(""), "source": "plugin", "why": plugin, "at": now() });
+    if !e.counters.queue_moderation(&record).await {
+        tracing::warn!(guild, plugin, "moderation queue unavailable (no Redis) — {kind} not recorded");
+    }
+}
+
+// ── gateway events → plugin events ────────────────────────────────────────────────────────────────
+
+fn one(info: MemberInfo) -> HashMap<String, MemberInfo> {
+    HashMap::from([(info.id.clone(), info)])
+}
+
+fn is_self(e: &Engine, user: u64) -> bool {
+    e.plugins.bot_id.get() == Some(&user)
+}
+
+pub async fn on_message(e: &Arc<Engine>, m: &Message, edit: bool) {
+    let Some(guild) = m.guild_id.map(|g| g.get()) else { return };
+    if m.webhook_id.is_some() || is_self(e, m.author.id.get()) || (edit && m.edited_timestamp.is_none()) {
+        return;
+    }
+    let info = match &m.member {
+        Some(pm) => member_info(&e.cache, guild, Raw { user: &m.author, nick: pm.nick.as_deref(), roles: &pm.roles, joined: pm.joined_at, premium: pm.premium_since, timeout: pm.communication_disabled_until, perms: None }),
+        None => bare_member(&m.author),
+    };
+    let ev = EventData {
+        kind: if edit { "message_edit" } else { "message" }.into(),
+        member: Some(info.id.clone()),
+        channel: Some(m.channel_id.get().to_string()),
+        message: Some(MessageInfo {
+            id: m.id.get().to_string(),
+            content: m.content.clone(),
+            has_image: m.attachments.iter().any(|a| a.content_type.as_deref().is_some_and(|t| t.starts_with("image/"))),
+            is_reply: m.referenced_message.is_some(),
+            is_forwarded: false,
+            attachments: m.attachments.len() as u32,
+            mentions: m.mentions.len() as u32,
+            role_mentions: m.mention_roles.len() as u32,
+        }),
+        ..Default::default()
+    };
+    dispatch(e, guild, ev, one(info), Origin::Message { channel: m.channel_id.get(), message: m.id.get() }, None).await;
+}
+
+pub async fn on_member_add(e: &Arc<Engine>, m: &MemberAdd) {
+    let guild = m.guild_id.get();
+    let info = member_info(&e.cache, guild, Raw { user: &m.user, nick: m.nick.as_deref(), roles: &m.roles, joined: m.joined_at, premium: m.premium_since, timeout: m.communication_disabled_until, perms: None });
+    e.plugins.seen.lock().unwrap().insert((guild, m.user.id.get()), Seen { booster: info.is_booster, timed_out: info.timed_out });
+    let ev = EventData { kind: "member_join".into(), member: Some(info.id.clone()), ..Default::default() };
+    dispatch(e, guild, ev, one(info), Origin::None, None).await;
+}
+
+pub async fn on_member_remove(e: &Arc<Engine>, m: &MemberRemove) {
+    let guild = m.guild_id.get();
+    e.plugins.seen.lock().unwrap().remove(&(guild, m.user.id.get()));
+    let info = bare_member(&m.user);
+    let ev = EventData { kind: "member_leave".into(), member: Some(info.id.clone()), ..Default::default() };
+    dispatch(e, guild, ev, one(info), Origin::None, None).await;
+}
+
+/// A member update is `member_update`, and also `boost` / `boost_end` when their boost started or stopped.
+pub async fn on_member_update(e: &Arc<Engine>, m: &MemberUpdate) {
+    let guild = m.guild_id.get();
+    let mut info = member_info(&e.cache, guild, Raw { user: &m.user, nick: m.nick.as_deref(), roles: &m.roles, joined: m.joined_at, premium: m.premium_since, timeout: m.communication_disabled_until, perms: None });
+    let before = {
+        let mut seen = e.plugins.seen.lock().unwrap();
+        if seen.len() > 300_000 {
+            seen.clear();
+        }
+        seen.insert((guild, m.user.id.get()), Seen { booster: info.is_booster, timed_out: info.timed_out })
+    };
+    // Not seen before: assume nothing changed rather than guess a timeout or a boost.
+    info.was_timed_out = before.map(|b| b.timed_out).unwrap_or(info.timed_out);
+    let id = info.id.clone();
+    let members = one(info.clone());
+    dispatch(e, guild, EventData { kind: "member_update".into(), member: Some(id.clone()), ..Default::default() }, members.clone(), Origin::None, None).await;
+    if let Some(b) = before {
+        if !b.booster && info.is_booster {
+            dispatch(e, guild, EventData { kind: "boost".into(), member: Some(id), ..Default::default() }, members, Origin::None, None).await;
+        } else if b.booster && !info.is_booster {
+            dispatch(e, guild, EventData { kind: "boost_end".into(), member: Some(id), ..Default::default() }, members, Origin::None, None).await;
+        }
+    }
+}
+
+pub async fn on_reaction(e: &Arc<Engine>, r: &GatewayReaction, add: bool) {
+    let Some(guild) = r.guild_id.map(|g| g.get()) else { return };
+    if is_self(e, r.user_id.get()) {
+        return;
+    }
+    let info = match &r.member {
+        Some(m) => member_info(&e.cache, guild, Raw { user: &m.user, nick: m.nick.as_deref(), roles: &m.roles, joined: m.joined_at, premium: m.premium_since, timeout: m.communication_disabled_until, perms: None }),
+        None => match fetch_member(e, guild, r.user_id.get()).await {
+            Some(i) => i,
+            None => return,
+        },
+    };
+    let emoji = match &r.emoji {
+        EmojiReactionType::Unicode { name } => name.clone(),
+        EmojiReactionType::Custom { name, .. } => name.clone().unwrap_or_default(),
+    };
+    let ev = EventData {
+        kind: if add { "reaction_add" } else { "reaction_remove" }.into(),
+        member: Some(info.id.clone()),
+        channel: Some(r.channel_id.get().to_string()),
+        message: Some(MessageInfo { id: r.message_id.get().to_string(), ..Default::default() }),
+        emoji: Some(emoji),
+        ..Default::default()
+    };
+    dispatch(e, guild, ev, one(info), Origin::Message { channel: r.channel_id.get(), message: r.message_id.get() }, None).await;
+}
+
+/// "10m", "2h", "1d", "1w", "30s" (or a number of minutes).
+fn parse_duration(s: &str) -> Option<f64> {
+    let s = s.trim().to_lowercase();
+    if let Ok(n) = s.parse::<f64>() {
+        return Some(n * 60.0);
+    }
+    let (num, unit) = s.split_at(s.find(|c: char| c.is_alphabetic())?);
+    let n: f64 = num.trim().parse().ok()?;
+    let mult = match unit.trim() {
+        "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+        "h" | "hr" | "hour" | "hours" => 3600.0,
+        "d" | "day" | "days" => 86_400.0,
+        "w" | "week" | "weeks" => 604_800.0,
+        _ => return None,
+    };
+    Some(n * mult)
+}
+
+/// `rrl:<plugin>:b:<button>` / `rrl:<plugin>:f:<form>`.
+fn plugin_custom_id(custom: &str) -> Option<(&str, &str, &str)> {
+    let rest = custom.strip_prefix("rrl:")?;
+    let (plugin, rest) = rest.split_once(':')?;
+    let (kind, id) = rest.split_once(':')?;
+    Some((plugin, kind, id))
+}
+
+pub async fn on_interaction(e: &Arc<Engine>, i: &Interaction) {
+    if e.plugins.mode == Mode::Off {
+        return;
+    }
+    let (Some(guild), Some(pm)) = (i.guild_id.map(|g| g.get()), i.member.as_ref()) else { return };
+    let Some(user) = pm.user.as_ref() else { return };
+    let info = member_info(&e.cache, guild, Raw { user, nick: pm.nick.as_deref(), roles: &pm.roles, joined: pm.joined_at, premium: pm.premium_since, timeout: pm.communication_disabled_until, perms: pm.permissions });
+    let mut members = one(info.clone());
+    let channel = i.channel.as_ref().map(|c| c.id.get().to_string());
+    let mut ev = EventData { member: Some(info.id.clone()), channel, ..Default::default() };
+    let (plugin_id, component) = match &i.data {
+        // Only guild commands: the plugins' own, registered where they're installed.
+        Some(InteractionData::ApplicationCommand(cmd)) if cmd.guild_id.is_some() => {
+            let Ok(gp) = e.plugins.data.guild(guild).await else { return };
+            let Some(inst) = gp.list.iter().find(|x| x.plugin.commands.iter().any(|c| c.name == cmd.name)) else { return };
+            let decl = inst.plugin.commands.iter().find(|c| c.name == cmd.name).expect("found above");
+            for o in &cmd.options {
+                let ty = decl.options.iter().find(|d| d.name == o.name).map(|d| d.ty.as_str()).unwrap_or("text");
+                let v = match (&o.value, ty) {
+                    (CommandOptionValue::String(s), "duration") => parse_duration(s).map(Value::Duration).unwrap_or(Value::Empty),
+                    (CommandOptionValue::String(s), _) => Value::Text(s.clone()),
+                    (CommandOptionValue::Integer(n), _) => Value::Number(*n as f64),
+                    (CommandOptionValue::Number(n), _) => Value::Number(*n),
+                    (CommandOptionValue::Boolean(b), _) => Value::Bool(*b),
+                    (CommandOptionValue::Role(r), _) => Value::Role(r.get().to_string()),
+                    (CommandOptionValue::Channel(c), _) => Value::Channel(c.get().to_string()),
+                    (CommandOptionValue::User(u), _) => {
+                        let resolved = cmd.resolved.as_ref();
+                        let user = resolved.and_then(|r| r.users.get(u));
+                        let im = resolved.and_then(|r| r.members.get(u));
+                        if let Some(user) = user {
+                            let mi = match im {
+                                Some(m) => member_info(&e.cache, guild, Raw { user, nick: m.nick.as_deref(), roles: &m.roles, joined: m.joined_at, premium: m.premium_since, timeout: m.communication_disabled_until, perms: Some(m.permissions) }),
+                                None => bare_member(user),
+                            };
+                            members.insert(mi.id.clone(), mi);
+                        }
+                        Value::Member(u.get().to_string())
+                    }
+                    _ => Value::Empty,
+                };
+                ev.options.insert(o.name.clone(), v);
+            }
+            ev.kind = "command".into();
+            ev.name = Some(cmd.name.clone());
+            (inst.plugin_id.clone(), false)
+        }
+        Some(InteractionData::MessageComponent(c)) => {
+            let Some((plugin, "b", id)) = plugin_custom_id(&c.custom_id) else { return };
+            ev.kind = if c.component_type == ComponentType::Button { "button" } else { "select" }.into();
+            ev.name = Some(id.to_string());
+            ev.value = c.values.first().cloned().or_else(|| Some(id.to_string()));
+            if let Some(m) = &i.message {
+                ev.message = Some(MessageInfo { id: m.id.get().to_string(), content: m.content.clone(), ..Default::default() });
+            }
+            (plugin.to_string(), true)
+        }
+        Some(InteractionData::ModalSubmit(mdl)) => {
+            let Some((plugin, "f", id)) = plugin_custom_id(&mdl.custom_id) else { return };
+            let Ok(gp) = e.plugins.data.guild(guild).await else { return };
+            let form = gp.list.iter().find(|x| x.plugin_id == plugin).and_then(|x| x.plugin.forms.iter().find(|f| f.id == id).cloned());
+            for row in &mdl.components {
+                for c in &row.components {
+                    let raw = c.value.clone().unwrap_or_default();
+                    let ty = form.as_ref().and_then(|f| f.fields.iter().find(|x| x.name == c.custom_id)).map(|x| x.ty.clone()).unwrap_or_default();
+                    let v = if ty == "number" { raw.trim().parse().map(Value::Number).unwrap_or(Value::Empty) } else if raw.is_empty() { Value::Empty } else { Value::Text(raw) };
+                    ev.answers.insert(c.custom_id.clone(), v);
+                }
+            }
+            ev.kind = "form".into();
+            ev.name = Some(id.to_string());
+            (plugin.to_string(), false)
+        }
+        _ => return,
+    };
+    let origin = Origin::Interaction { id: i.id.get(), token: i.token.clone(), component };
+    dispatch(e, guild, ev, members, origin, Some(plugin_id)).await;
+}
+
+// ── loops ─────────────────────────────────────────────────────────────────────────────────────────
+
+/// Fires due timers every second (and takes back roles given `for` a while).
+pub async fn timer_loop(e: Arc<Engine>) {
+    if e.plugins.mode != Mode::On || !e.plugins.timers.available() {
+        return;
+    }
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    loop {
+        tick.tick().await;
+        for due in e.plugins.timers.take_due(now()).await {
+            let e = e.clone();
+            tokio::spawn(async move {
+                match due {
+                    Due::Timer { guild, plugin, member, name } => {
+                        let Some(info) = fetch_member(&e, guild, member).await else { return };
+                        let ev = EventData { kind: "timer".into(), name: Some(name), member: Some(info.id.clone()), ..Default::default() };
+                        dispatch(&e, guild, ev, one(info), Origin::None, Some(plugin)).await;
+                    }
+                    Due::Role { guild, member, role } => {
+                        if safe_role(&e, guild, role) {
+                            let _ = e.http.remove_guild_member_role(Id::new(guild), Id::new(member), Id::new(role)).await;
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Plain text of a description (`"…"` or `en "…" ar "…"`), for command definitions.
+fn static_text(e: &Expr, ar: bool) -> String {
+    match &e.kind {
+        ExprKind::Text { parts } => parts.iter().map(|p| if let TextPart::Lit { v } = p { v.as_str() } else { "" }).collect(),
+        ExprKind::Bilingual { en, ar: a } => static_text(if ar { a } else { en }, ar),
+        _ => String::new(),
+    }
+}
+
+fn clip(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+/// Discord's definition of each of a plugin's commands.
+pub fn command_defs(p: &Plugin) -> Vec<(String, Json)> {
+    p.commands
+        .iter()
+        .map(|c| {
+            let options: Vec<Json> = c
+                .options
+                .iter()
+                .map(|o| {
+                    let kind = match o.ty.as_str() {
+                        "number" => 10,
+                        "bool" => 5,
+                        "member" => 6,
+                        "channel" => 7,
+                        "role" => 8,
+                        _ => 3,
+                    };
+                    let mut d = json!({ "type": kind, "name": o.name, "description": clip(&static_text(&o.label, false), 100), "required": o.required });
+                    let ar = static_text(&o.label, true);
+                    if !ar.is_empty() && ar != static_text(&o.label, false) {
+                        d["description_localizations"] = json!({ "ar": clip(&ar, 100) });
+                    }
+                    d
+                })
+                .collect();
+            let en = static_text(&c.description, false);
+            let mut d = json!({ "name": c.name, "type": 1, "description": clip(if en.is_empty() { &c.name } else { &en }, 100), "options": options });
+            let ar = static_text(&c.description, true);
+            if !ar.is_empty() && ar != en {
+                d["description_localizations"] = json!({ "ar": clip(&ar, 100) });
+            }
+            (c.name.clone(), d)
+        })
+        .collect()
+}
+
+/// Keeps every server's guild commands matching its installed plugins: adds, updates and removes only the commands
+/// the engine itself registered (`plugincommands`), never the bot's own.
+pub async fn command_sync_loop(e: Arc<Engine>) {
+    if e.plugins.mode == Mode::Off {
+        return;
+    }
+    let mut synced: HashMap<u64, i64> = HashMap::new();
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+    loop {
+        tick.tick().await;
+        let Some(&app) = e.plugins.app_id.get() else { continue };
+        let guilds = match e.plugins.data.installed_guilds().await {
+            Ok(g) => g,
+            Err(err) => {
+                tracing::warn!("reading plugin installs failed: {err}");
+                continue;
+            }
+        };
+        for (guild, changed) in guilds {
+            if synced.get(&guild) == Some(&changed) {
+                continue;
+            }
+            e.plugins.data.forget(guild).await;
+            match sync_guild(&e, app, guild).await {
+                Ok(()) => {
+                    synced.insert(guild, changed);
+                }
+                Err(err) => tracing::warn!(guild, "syncing plugin commands failed: {err}"),
+            }
+        }
+    }
+}
+
+async fn sync_guild(e: &Engine, app: u64, guild: u64) -> anyhow::Result<()> {
+    let gp = e.plugins.data.guild(guild).await?;
+    let mut want: HashMap<String, Json> = HashMap::new();
+    for inst in &gp.list {
+        for (name, def) in command_defs(&inst.plugin) {
+            // Two plugins can't share a command name: the first installed keeps it.
+            want.entry(name).or_insert(def);
+        }
+    }
+    let mut have = e.plugins.data.registered(guild).await?;
+    let dry = e.plugins.mode == Mode::Dry;
+    for (name, def) in &want {
+        let hash = def.to_string();
+        match have.get(name) {
+            Some((_, h)) if *h == hash => {}
+            Some((cid, _)) => {
+                if dry {
+                    tracing::info!(guild, command = %name, "DRY RUN — would update the command");
+                    continue;
+                }
+                discord::update_guild_command(&e.http, app, guild, *cid, def).await?;
+                have.insert(name.clone(), (*cid, hash));
+            }
+            None => {
+                if dry {
+                    tracing::info!(guild, command = %name, "DRY RUN — would add the command");
+                    continue;
+                }
+                let cid = discord::create_guild_command(&e.http, app, guild, def).await?;
+                have.insert(name.clone(), (cid, hash));
+            }
+        }
+    }
+    let gone: Vec<(String, u64)> = have.iter().filter(|(n, _)| !want.contains_key(*n)).map(|(n, (id, _))| (n.clone(), *id)).collect();
+    for (name, cid) in gone {
+        if dry {
+            tracing::info!(guild, command = %name, "DRY RUN — would remove the command");
+            continue;
+        }
+        // Already deleted by hand is fine.
+        let _ = discord::delete_guild_command(&e.http, app, guild, cid).await;
+        have.remove(&name);
+    }
+    if !dry {
+        e.plugins.data.save_registered(guild, &have).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_and_custom_ids() {
+        assert_eq!(parse_duration("10m"), Some(600.0));
+        assert_eq!(parse_duration("2 h"), Some(7200.0));
+        assert_eq!(parse_duration("1d"), Some(86_400.0));
+        assert_eq!(parse_duration("15"), Some(900.0));
+        assert_eq!(parse_duration("soon"), None);
+        assert_eq!(plugin_custom_id("rrl:streaks:b:yes"), Some(("streaks", "b", "yes")));
+        assert_eq!(plugin_custom_id("ticket:open"), None);
+    }
+
+    #[test]
+    fn command_definitions_come_from_the_plugin() {
+        let src = include_str!("../../../rrl/examples/streaks.rrl");
+        let p = rrl::check_source(src).0.unwrap();
+        let defs = command_defs(&p);
+        let (name, d) = &defs[2];
+        assert_eq!(name, "streak-return");
+        assert_eq!(d["description"], "Give back a streak that was just lost");
+        assert_eq!(d["description_localizations"]["ar"], "إرجاع سلسلة انتهت للتو");
+        assert_eq!(d["options"][0], json!({ "type": 6, "name": "user", "description": "Whose streak", "required": true }));
+    }
+}
